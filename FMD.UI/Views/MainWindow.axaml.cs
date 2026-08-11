@@ -16,13 +16,17 @@ namespace FMD.UI.Views;
 public partial class MainWindow : Window
 {
     private Point _lastMouse;
+    private Point _lastScreenPos; // 光标在 RootGrid 坐标系中的位置（屏幕坐标）
+    private Point _lastWorldPos;  // 光标在 ModCanvas 坐标系中的位置（世界坐标）
     private bool _isPanning;
     private const double MinScale = 0.1;
     private const double MaxScale = 5.0;
 
-    // 独立缩放/平移状态（不用共享 Transform）
+    // 独立缩放/平移状态
     private double _scale = 1;
     private double _tx, _ty;
+    private readonly ScaleTransform _scaleXform = new(1, 1);
+    private readonly TranslateTransform _translateXform = new(0, 0);
 
     private readonly EditorViewModel _vm;
     private readonly WikiDatabase _wiki = new();
@@ -30,6 +34,7 @@ public partial class MainWindow : Window
     private Point _dragStartPos;
     private double _dragStartX, _dragStartY;
     private readonly List<Avalonia.Controls.Shapes.Line> _lines = [];
+    private int _zCounter;
 
     public MainWindow()
     {
@@ -37,38 +42,66 @@ public partial class MainWindow : Window
         _vm = new EditorViewModel();
         DataContext = _vm;
 
-        RootGrid.PointerWheelChanged += OnPointerWheel;
         RootGrid.PointerPressed += OnPointerPressed;
         RootGrid.PointerReleased += OnPointerReleased;
         RootGrid.PointerMoved += OnPointerMoved;
+        // 在 Window 层监听滚轮事件，确保以光标为中心缩放
+        this.AddHandler(PointerWheelChangedEvent, OnPointerWheel,
+            Avalonia.Interactivity.RoutingStrategies.Bubble, handledEventsToo: true);
 
         var wikiPath = FindWikiEntries();
         if (wikiPath != null) _wiki.Load(wikiPath);
 
-        // 网格层设为超大尺寸，确保平移后不会露底
+        // 网格层设为超大尺寸
         SmallGridLayer.Width = SmallGridLayer.Height = 100000;
         BigGridLayer.Width = BigGridLayer.Height = 100000;
 
-        ApplyTransform();
+        // 初始化变换（复用实例）
+        var tg = new TransformGroup { Children = { _scaleXform, _translateXform } };
+        SmallGridLayer.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left;
+        SmallGridLayer.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top;
+        BigGridLayer.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left;
+        BigGridLayer.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top;
+        foreach (var layer in new Visual[] { SmallGridLayer, BigGridLayer, ModCanvas, ArrowCanvas })
+        {
+            layer.RenderTransformOrigin = RelativePoint.TopLeft;
+            layer.RenderTransform = tg;
+        }
+
+        _lastScreenPos = new Point(RootGrid.Bounds.Width / 2, RootGrid.Bounds.Height / 2);
+        _lastWorldPos = ScreenToWorld(_lastScreenPos);
     }
+
+    private Point ScreenToWorld(Point screenPoint)
+        => new((screenPoint.X - _tx) / _scale, (screenPoint.Y - _ty) / _scale);
 
     private void ApplyTransform()
     {
-        var tg = new TransformGroup();
-        tg.Children.Add(new ScaleTransform(_scale, _scale));
-        tg.Children.Add(new TranslateTransform(_tx, _ty));
-        SmallGridLayer.RenderTransform = tg;
-        BigGridLayer.RenderTransform = tg; // 可以共享，都是只读渲染
-        ModCanvas.RenderTransform = tg;
-        ArrowCanvas.RenderTransform = tg;
+        _scaleXform.ScaleX = _scaleXform.ScaleY = _scale;
+        _translateXform.X = _tx;
+        _translateXform.Y = _ty;
     }
 
     // ═══ 输入 ═══
 
     private void OnPointerWheel(object? s, PointerWheelEventArgs e)
     {
-        var p = e.GetPosition(RootGrid);
-        ZoomAt(e.Delta.Y > 0 ? 1.1 : 1.0 / 1.1, p.X, p.Y);
+        // 使用 OnPointerMoved 追踪的屏幕坐标和世界坐标，避免滚轮事件 GetPosition 不可靠
+        var screenP = _lastScreenPos;
+        var worldP = _lastWorldPos;
+        var factor = e.Delta.Y > 0 ? 1.1 : 1.0 / 1.1;
+        var ns = _scale * factor;
+        if (ns < MinScale || ns > MaxScale) return;
+
+        // 以光标为中心缩放：
+        // worldP 已经是光标下的世界坐标（ModCanvas 本地坐标，含逆变换）
+        // 新变换后，同一世界点应落在同一屏幕位置 screenP
+        _scale = ns;
+        _tx = screenP.X - worldP.X * _scale;
+        _ty = screenP.Y - worldP.Y * _scale;
+
+        ApplyTransform();
+        _vm.ZoomLabel = $"{_scale * 100:F0}%";
         e.Handled = true;
     }
 
@@ -85,13 +118,17 @@ public partial class MainWindow : Window
 
     private void OnPointerReleased(object? s, PointerReleasedEventArgs e)
     {
+        if (!_isPanning) return;
         _isPanning = false;
         Cursor = Cursor.Default;
     }
 
     private void OnPointerMoved(object? s, PointerEventArgs e)
     {
+        // 同时追踪屏幕坐标和世界坐标，供滚轮缩放使用
         var p = e.GetPosition(RootGrid);
+        _lastScreenPos = p;
+        _lastWorldPos = ScreenToWorld(p);
         if (_isPanning)
         {
             _tx += p.X - _lastMouse.X;
@@ -121,14 +158,15 @@ public partial class MainWindow : Window
     }
 
     private void ZoomIn_Click(object? s, Avalonia.Interactivity.RoutedEventArgs e)
-        => ZoomAt(1.1, Bounds.Width / 2, Bounds.Height / 2);
+        => ZoomAt(1.1, RootGrid.Bounds.Width / 2, RootGrid.Bounds.Height / 2);
     private void ZoomOut_Click(object? s, Avalonia.Interactivity.RoutedEventArgs e)
-        => ZoomAt(1.0 / 1.1, Bounds.Width / 2, Bounds.Height / 2);
+        => ZoomAt(1.0 / 1.1, RootGrid.Bounds.Width / 2, RootGrid.Bounds.Height / 2);
     private void Reset_Click(object? s, Avalonia.Interactivity.RoutedEventArgs e)
     {
         _scale = 1; _tx = _ty = 0;
         ApplyTransform();
         _vm.ZoomLabel = "100%";
+        _lastWorldPos = ScreenToWorld(_lastScreenPos);
     }
 
     // ═══ 加载 ═══
@@ -268,6 +306,8 @@ public partial class MainWindow : Window
         Canvas.SetLeft(lbl, box.X);
         Canvas.SetTop(lbl, labelY);
 
+        var c = new Canvas();
+
         // 拖拽
         bg.PointerPressed += (_, e) =>
         {
@@ -277,6 +317,7 @@ public partial class MainWindow : Window
                 _dragStartPos = e.GetPosition(ModCanvas);
                 _dragStartX = box.X;
                 _dragStartY = box.Y;
+                BringToFront(c);
                 e.Handled = true;
             }
         };
@@ -297,10 +338,14 @@ public partial class MainWindow : Window
             }
         };
 
-        var c = new Canvas();
         c.Children.Add(bg);
         c.Children.Add(lbl);
         return c;
+    }
+
+    private void BringToFront(Control c)
+    {
+        c.ZIndex = ++_zCounter;
     }
 
     private void UpdateConnections() { foreach (var c in _vm.Connections) c.UpdatePositions(); }

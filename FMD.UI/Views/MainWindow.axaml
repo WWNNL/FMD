@@ -20,40 +20,12 @@
           ClipToBounds="True">
 
         <!-- 大网格 -->
-        <Border x:Name="BigGridLayer" IsHitTestVisible="False">
-            <Border.Background>
-                <DrawingBrush TileMode="Tile" Stretch="None" DestinationRect="0,0,200,200">
-                    <DrawingBrush.Drawing>
-                        <GeometryDrawing Brush="Transparent">
-                            <GeometryDrawing.Pen>
-                                <Pen Brush="#3A6A9C" Thickness="1"/>
-                            </GeometryDrawing.Pen>
-                            <GeometryDrawing.Geometry>
-                                <RectangleGeometry Rect="0,0,200,200"/>
-                            </GeometryDrawing.Geometry>
-                        </GeometryDrawing>
-                    </DrawingBrush.Drawing>
-                </DrawingBrush>
-            </Border.Background>
-        </Border>
+        <Border x:Name="BigGridLayer" IsHitTestVisible="False"
+                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
 
         <!-- 小网格 -->
-        <Border x:Name="SmallGridLayer" IsHitTestVisible="False">
-            <Border.Background>
-                <DrawingBrush TileMode="Tile" Stretch="None" DestinationRect="0,0,40,40">
-                    <DrawingBrush.Drawing>
-                        <GeometryDrawing Brush="Transparent">
-                            <GeometryDrawing.Pen>
-                                <Pen Brush="#2A5A8C" Thickness="0.5"/>
-                            </GeometryDrawing.Pen>
-                            <GeometryDrawing.Geometry>
-                                <RectangleGeometry Rect="0,0,40,40"/>
-                            </GeometryDrawing.Geometry>
-                        </GeometryDrawing>
-                    </DrawingBrush.Drawing>
-                </DrawingBrush>
-            </Border.Background>
-        </Border>
+        <Border x:Name="SmallGridLayer" IsHitTestVisible="False"
+                HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
 
         <!-- 依赖箭头层 -->
         <Canvas x:Name="ArrowCanvas" IsHitTestVisible="False"/>
