@@ -1,56 +1,78 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using FMD.Models;
+using FMD.Services;
 using FMD.UI.ViewModels;
 
 namespace FMD.UI.Views;
 
 public partial class MainWindow : Window
 {
-    private readonly ScaleTransform _scale;
-    private readonly TranslateTransform _translate;
-    private readonly TransformGroup _transform;
-
     private Point _lastMouse;
     private bool _isPanning;
     private const double MinScale = 0.1;
     private const double MaxScale = 5.0;
 
+    // 独立缩放/平移状态（不用共享 Transform）
+    private double _scale = 1;
+    private double _tx, _ty;
+
+    private readonly EditorViewModel _vm;
+    private readonly WikiDatabase _wiki = new();
+    private ModBoxViewModel? _dragging;
+    private Point _dragStartPos;
+    private double _dragStartX, _dragStartY;
+    private readonly List<Avalonia.Controls.Shapes.Line> _lines = [];
+
     public MainWindow()
     {
         InitializeComponent();
+        _vm = new EditorViewModel();
+        DataContext = _vm;
 
-        _scale = new ScaleTransform(1, 1);
-        _translate = new TranslateTransform(0, 0);
-        _transform = new TransformGroup { Children = { _scale, _translate } };
-
-        // 三层共享同一个 TransformGroup
-        SmallGridLayer.RenderTransform = _transform;
-        BigGridLayer.RenderTransform = _transform;
-        ContentLayer.RenderTransform = _transform;
-
-        // 网格层足够大，缩小后也不露边
-        const double huge = 50000;
-        SmallGridLayer.Width = SmallGridLayer.Height = huge;
-        BigGridLayer.Width = BigGridLayer.Height = huge;
-        ContentLayer.Width = ContentLayer.Height = huge;
-
-        // 输入
         RootGrid.PointerWheelChanged += OnPointerWheel;
         RootGrid.PointerPressed += OnPointerPressed;
         RootGrid.PointerReleased += OnPointerReleased;
         RootGrid.PointerMoved += OnPointerMoved;
+
+        var wikiPath = FindWikiEntries();
+        if (wikiPath != null) _wiki.Load(wikiPath);
+
+        // 网格层设为超大尺寸，确保平移后不会露底
+        SmallGridLayer.Width = SmallGridLayer.Height = 100000;
+        BigGridLayer.Width = BigGridLayer.Height = 100000;
+
+        ApplyTransform();
     }
 
-    private void OnPointerWheel(object? sender, PointerWheelEventArgs e)
+    private void ApplyTransform()
+    {
+        var tg = new TransformGroup();
+        tg.Children.Add(new ScaleTransform(_scale, _scale));
+        tg.Children.Add(new TranslateTransform(_tx, _ty));
+        SmallGridLayer.RenderTransform = tg;
+        BigGridLayer.RenderTransform = tg; // 可以共享，都是只读渲染
+        ModCanvas.RenderTransform = tg;
+        ArrowCanvas.RenderTransform = tg;
+    }
+
+    // ═══ 输入 ═══
+
+    private void OnPointerWheel(object? s, PointerWheelEventArgs e)
     {
         var p = e.GetPosition(RootGrid);
         ZoomAt(e.Delta.Y > 0 ? 1.1 : 1.0 / 1.1, p.X, p.Y);
         e.Handled = true;
     }
 
-    private void OnPointerPressed(object? sender, PointerPressedEventArgs e)
+    private void OnPointerPressed(object? s, PointerPressedEventArgs e)
     {
         if (e.GetCurrentPoint(RootGrid).Properties.IsMiddleButtonPressed)
         {
@@ -61,39 +83,256 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnPointerReleased(object? sender, PointerReleasedEventArgs e)
+    private void OnPointerReleased(object? s, PointerReleasedEventArgs e)
     {
         _isPanning = false;
         Cursor = Cursor.Default;
     }
 
-    private void OnPointerMoved(object? sender, PointerEventArgs e)
+    private void OnPointerMoved(object? s, PointerEventArgs e)
     {
-        if (!_isPanning) return;
         var p = e.GetPosition(RootGrid);
-        _translate.X += p.X - _lastMouse.X;
-        _translate.Y += p.Y - _lastMouse.Y;
-        _lastMouse = p;
+        if (_isPanning)
+        {
+            _tx += p.X - _lastMouse.X;
+            _ty += p.Y - _lastMouse.Y;
+            _lastMouse = p;
+            ApplyTransform();
+            return;
+        }
+        if (_dragging != null)
+        {
+            var mp = e.GetPosition(ModCanvas);
+            _dragging.X = _dragStartX + (mp.X - _dragStartPos.X);
+            _dragging.Y = _dragStartY + (mp.Y - _dragStartPos.Y);
+            UpdateConnections();
+        }
     }
 
     private void ZoomAt(double factor, double cx, double cy)
     {
-        var ns = _scale.ScaleX * factor;
+        var ns = _scale * factor;
         if (ns < MinScale || ns > MaxScale) return;
-        _scale.ScaleX = _scale.ScaleY = ns;
-        _translate.X = cx - factor * (cx - _translate.X);
-        _translate.Y = cy - factor * (cy - _translate.Y);
-        if (DataContext is MainWindowViewModel vm) vm.ZoomLabel = $"{ns * 100:F0}%";
+        _tx = cx - factor * (cx - _tx);
+        _ty = cy - factor * (cy - _ty);
+        _scale = ns;
+        ApplyTransform();
+        _vm.ZoomLabel = $"{_scale * 100:F0}%";
     }
 
-    private void ZoomIn_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private void ZoomIn_Click(object? s, Avalonia.Interactivity.RoutedEventArgs e)
         => ZoomAt(1.1, Bounds.Width / 2, Bounds.Height / 2);
-    private void ZoomOut_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private void ZoomOut_Click(object? s, Avalonia.Interactivity.RoutedEventArgs e)
         => ZoomAt(1.0 / 1.1, Bounds.Width / 2, Bounds.Height / 2);
-    private void Reset_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private void Reset_Click(object? s, Avalonia.Interactivity.RoutedEventArgs e)
     {
-        _scale.ScaleX = _scale.ScaleY = 1;
-        _translate.X = _translate.Y = 0;
-        if (DataContext is MainWindowViewModel vm) vm.ZoomLabel = "100%";
+        _scale = 1; _tx = _ty = 0;
+        ApplyTransform();
+        _vm.ZoomLabel = "100%";
+    }
+
+    // ═══ 加载 ═══
+
+    private async void SelectFolder_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = "选择 Mods 文件夹" });
+        if (folders.Count == 0) return;
+        await LoadModsAsync(folders[0].Path.LocalPath);
+    }
+
+    private async Task LoadModsAsync(string folderPath)
+    {
+        _vm.StatusText = "正在分析 Mod...";
+        ModCanvas.Children.Clear();
+        ArrowCanvas.Children.Clear();
+        _vm.ModBoxes.Clear();
+        _vm.Connections.Clear();
+        _lines.Clear();
+
+        try
+        {
+            var results = await Task.Run(async () =>
+            {
+                var client = new ModrinthClient(verbose: false);
+                var analyzer = new ModAnalyzer(client, _wiki);
+                return await analyzer.AnalyzeAsync(folderPath, (done, total, msg) =>
+                {
+                    Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+                        _vm.StatusText = $"[{done}/{total}] {msg}");
+                });
+            });
+
+            RenderMods(results);
+            _vm.StatusText = $"已加载 {results.Count} 个 Mod";
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"分析失败: {ex.Message}";
+        }
+    }
+
+    // ═══ 渲染 ═══
+
+    private void RenderMods(List<ModOutputModel> mods)
+    {
+        var cols = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(mods.Count)));
+        var spacing = 120;
+        var idToBox = new Dictionary<string, ModBoxViewModel>();
+
+        for (int i = 0; i < mods.Count; i++)
+        {
+            var mod = mods[i];
+            var x = (i % cols) * spacing + 40;
+            var y = (i / cols) * spacing + 40;
+            var box = new ModBoxViewModel(mod, x, y);
+            _vm.ModBoxes.Add(box);
+            if (mod.Id != null) idToBox[mod.Id] = box;
+            ModCanvas.Children.Add(CreateModBox(box));
+        }
+
+        // 依赖连线
+        foreach (var box in _vm.ModBoxes)
+        {
+            foreach (var dep in box.Data.Dependencies)
+            {
+                if (!idToBox.TryGetValue(dep.Id, out var target)) continue;
+                var conn = new ConnectionViewModel(box, target);
+                _vm.Connections.Add(conn);
+                var line = new Avalonia.Controls.Shapes.Line
+                {
+                    Stroke = new SolidColorBrush(Color.FromRgb(90, 130, 180)),
+                    StrokeThickness = 1.5,
+                    StartPoint = new Point(conn.X1, conn.Y1),
+                    EndPoint = new Point(conn.X2, conn.Y2),
+                    IsHitTestVisible = false
+                };
+                ArrowCanvas.Children.Add(line);
+                _lines.Add(line);
+                conn.PropertyChanged += (_, _) =>
+                {
+                    line.StartPoint = new Point(conn.X1, conn.Y1);
+                    line.EndPoint = new Point(conn.X2, conn.Y2);
+                };
+            }
+        }
+    }
+
+    private Canvas CreateModBox(ModBoxViewModel box)
+    {
+        const double s = ModBoxViewModel.BoxSize;
+        const double labelH = 22;
+        var color = HashColor(box.Data.ModName ?? box.Data.FileName);
+
+        // 方块（先加，在下层）
+        var bg = new Border
+        {
+            Background = new SolidColorBrush(color),
+            CornerRadius = new CornerRadius(4),
+            Width = s, Height = s
+        };
+
+        if (!string.IsNullOrEmpty(box.Data.ModIconUrl))
+        {
+            var img = new Image { Stretch = Stretch.UniformToFill, Width = s, Height = s };
+            _ = LoadImageAsync(img, box.Data.ModIconUrl);
+            bg.Child = img;
+        }
+        else
+        {
+            var initials = box.Data.FileName.Length > 0
+                ? box.Data.FileName[..Math.Min(2, box.Data.FileName.Length)].ToUpper() : "??";
+            bg.Child = new TextBlock
+            {
+                Text = initials, FontSize = 20, FontWeight = FontWeight.Bold,
+                Foreground = new SolidColorBrush(Colors.White),
+                HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
+                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
+            };
+        }
+
+        Canvas.SetLeft(bg, box.X);
+        Canvas.SetTop(bg, box.Y);
+
+        // 名称标签（后加，在上层，自适应上下）
+        var lbl = new TextBlock
+        {
+            Text = box.DisplayName,
+            FontSize = 10, Foreground = new SolidColorBrush(Color.FromRgb(192, 208, 224)),
+            TextAlignment = TextAlignment.Center, Width = s,
+            TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxHeight = labelH,
+            Background = new SolidColorBrush(Color.FromArgb(200, 13, 29, 46)) // 半透明深蓝背景
+        };
+        var labelY = box.Y - labelH - 2;
+        if (labelY < 0) labelY = box.Y + s + 2; // 空间不够就放下面
+        Canvas.SetLeft(lbl, box.X);
+        Canvas.SetTop(lbl, labelY);
+
+        // 拖拽
+        bg.PointerPressed += (_, e) =>
+        {
+            if (e.GetCurrentPoint(bg).Properties.IsLeftButtonPressed)
+            {
+                _dragging = box;
+                _dragStartPos = e.GetPosition(ModCanvas);
+                _dragStartX = box.X;
+                _dragStartY = box.Y;
+                e.Handled = true;
+            }
+        };
+        bg.PointerReleased += (_, _) => { if (_dragging == box) _dragging = null; };
+
+        // 位置绑定
+        box.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(ModBoxViewModel.X) ||
+                e.PropertyName == nameof(ModBoxViewModel.Y))
+            {
+                Canvas.SetLeft(bg, box.X);
+                Canvas.SetTop(bg, box.Y);
+                var ly = box.Y - labelH - 2;
+                if (ly < 0) ly = box.Y + s + 2;
+                Canvas.SetLeft(lbl, box.X);
+                Canvas.SetTop(lbl, ly);
+            }
+        };
+
+        var c = new Canvas();
+        c.Children.Add(bg);
+        c.Children.Add(lbl);
+        return c;
+    }
+
+    private void UpdateConnections() { foreach (var c in _vm.Connections) c.UpdatePositions(); }
+
+    private static async Task LoadImageAsync(Image img, string url)
+    {
+        try
+        {
+            using var h = new System.Net.Http.HttpClient();
+            var b = await h.GetByteArrayAsync(url);
+            using var m = new System.IO.MemoryStream(b);
+            img.Source = new Avalonia.Media.Imaging.Bitmap(m);
+        }
+        catch { }
+    }
+
+    private static Color HashColor(string input)
+    {
+        int h = 0;
+        foreach (var c in input) h = (h * 31 + c) & 0xFFFFFF;
+        return Color.FromRgb(
+            (byte)Math.Max(40, (h >> 16) & 0xFF),
+            (byte)Math.Max(40, (h >> 8) & 0xFF),
+            (byte)Math.Max(40, h & 0xFF));
+    }
+
+    private static string? FindWikiEntries()
+    {
+        foreach (var p in new[] {
+            System.IO.Path.Combine(AppContext.BaseDirectory, "Data", "WikiEntries.txt"),
+            "/tmp/PCL/PCLCS/Resource/WikiEntries.txt"
+        }) if (System.IO.File.Exists(p)) return p;
+        return null;
     }
 }

@@ -29,8 +29,15 @@ public class ModAnalyzer
         _jarReader = new JarMetadataReader();
     }
 
-    public async Task<List<ModOutputModel>> AnalyzeAsync(string folderPath)
+    public async Task<List<ModOutputModel>> AnalyzeAsync(string folderPath,
+        Action<int, int, string>? onProgress = null)
     {
+        void Report(int done, int total, string msg)
+        {
+            Console.WriteLine($"[{done}/{total}] {msg}");
+            onProgress?.Invoke(done, total, msg);
+        }
+
         if (!Directory.Exists(folderPath))
         {
             Console.Error.WriteLine($"[Error] Directory not found: {folderPath}");
@@ -38,24 +45,27 @@ public class ModAnalyzer
         }
 
         var jarPaths = Directory.GetFiles(folderPath, "*.jar", SearchOption.AllDirectories);
-        Console.WriteLine($"[Info] Found {jarPaths.Length} .jar files");
+        var total = jarPaths.Length;
+        Console.WriteLine($"[Info] Found {total} .jar files");
+        Report(0, total, "计算 SHA1...");
 
         // ═══ 第一遍：计算所有 SHA1 + 读取本地元数据 ═══
         var jarInfos = new List<(string Path, string FileName, string Sha1, JarMetadata? Meta)>();
-        foreach (var path in jarPaths)
+        for (int i = 0; i < jarPaths.Length; i++)
         {
+            var path = jarPaths[i];
             var sha1 = ComputeSha1(path);
             var meta = _jarReader.Read(path);
             jarInfos.Add((path, Path.GetFileName(path), sha1, meta));
+            if (i % 10 == 0) Report(i + 1, total, "计算 SHA1...");
         }
+        Report(total, total, "SHA1 计算完成");
 
-        Console.WriteLine($"[Info] SHA1 computed. Querying Modrinth...");
-
-        // ═══ 批量查询 Modrinth（所有 SHA1 一次请求）═══
+        // ═══ 批量查询 Modrinth ═══
+        Report(0, total, "查询 Modrinth API...");
         var allSha1s = jarInfos.Select(j => j.Sha1).ToList();
         var versionFiles = await _client.LookupBySha1BatchAsync(allSha1s);
-
-        Console.WriteLine($"[Info] Modrinth hits: {versionFiles.Count}/{jarInfos.Count}");
+        Report(versionFiles.Count, total, $"Modrinth 命中 {versionFiles.Count}");
 
         // ═══ 批量获取项目信息 ═══
         var allProjectIds = versionFiles.Values.Select(v => v.ProjectId).Distinct().ToList();

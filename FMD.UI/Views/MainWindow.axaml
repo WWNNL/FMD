@@ -2,66 +2,86 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:FMD.UI.ViewModels"
         x:Class="FMD.UI.Views.MainWindow"
-        x:DataType="vm:MainWindowViewModel"
+        x:DataType="vm:EditorViewModel"
         Title="FMD — Mod Dependency Map"
         Width="1024" Height="680"
         MinWidth="640" MinHeight="400"
         Background="#1A3A5C">
 
+    <Window.Resources>
+        <FontFamily x:Key="Phosphor">avares://FMD.UI/Assets#Phosphor</FontFamily>
+    </Window.Resources>
+
     <Design.DataContext>
-        <vm:MainWindowViewModel/>
+        <vm:EditorViewModel/>
     </Design.DataContext>
 
-    <Grid x:Name="RootGrid"
-          Focusable="True"
-          Background="#1A3A5C">
+    <Grid x:Name="RootGrid" Focusable="True" Background="#1A3A5C"
+          ClipToBounds="True">
 
-        <!-- 大网格层（粗线） -->
+        <!-- 大网格 -->
         <Border x:Name="BigGridLayer" IsHitTestVisible="False">
             <Border.Background>
-                <DrawingBrush TileMode="Tile" Stretch="None"
-                              DestinationRect="0,0,200,200">
+                <DrawingBrush TileMode="Tile" Stretch="None" DestinationRect="0,0,200,200">
                     <DrawingBrush.Drawing>
                         <GeometryDrawing Brush="Transparent">
-                            <GeometryDrawing.Geometry>
-                                <RectangleGeometry Rect="0,0,200,200"/>
-                            </GeometryDrawing.Geometry>
                             <GeometryDrawing.Pen>
                                 <Pen Brush="#3A6A9C" Thickness="1"/>
                             </GeometryDrawing.Pen>
+                            <GeometryDrawing.Geometry>
+                                <RectangleGeometry Rect="0,0,200,200"/>
+                            </GeometryDrawing.Geometry>
                         </GeometryDrawing>
                     </DrawingBrush.Drawing>
                 </DrawingBrush>
             </Border.Background>
         </Border>
 
-        <!-- 小网格层（细线） -->
+        <!-- 小网格 -->
         <Border x:Name="SmallGridLayer" IsHitTestVisible="False">
             <Border.Background>
-                <DrawingBrush TileMode="Tile" Stretch="None"
-                              DestinationRect="0,0,40,40">
+                <DrawingBrush TileMode="Tile" Stretch="None" DestinationRect="0,0,40,40">
                     <DrawingBrush.Drawing>
                         <GeometryDrawing Brush="Transparent">
-                            <GeometryDrawing.Geometry>
-                                <RectangleGeometry Rect="0,0,40,40"/>
-                            </GeometryDrawing.Geometry>
                             <GeometryDrawing.Pen>
                                 <Pen Brush="#2A5A8C" Thickness="0.5"/>
                             </GeometryDrawing.Pen>
+                            <GeometryDrawing.Geometry>
+                                <RectangleGeometry Rect="0,0,40,40"/>
+                            </GeometryDrawing.Geometry>
                         </GeometryDrawing>
                     </DrawingBrush.Drawing>
                 </DrawingBrush>
             </Border.Background>
         </Border>
 
-        <!-- Mod 内容层（裁剪 + 变换） -->
-        <Border x:Name="ContentLayer" Background="Transparent" ClipToBounds="True">
-            <Canvas x:Name="ModCanvas" Width="100000" Height="100000">
-                <!-- Mod 方块将在此动态添加 -->
-            </Canvas>
+        <!-- 依赖箭头层 -->
+        <Canvas x:Name="ArrowCanvas" IsHitTestVisible="False"/>
+
+        <!-- Mod 方块层（直接 Canvas，无 Border 包裹） -->
+        <Canvas x:Name="ModCanvas" Background="Transparent"/>
+
+        <!-- 顶部工具栏 -->
+        <Border Background="#CC0D1B2A" CornerRadius="0,0,8,8" Padding="10,6"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12,0"
+                IsHitTestVisible="True">
+            <StackPanel Orientation="Horizontal" Spacing="10">
+                <Button Click="SelectFolder_Click"
+                        Background="#2A5A8C" Foreground="#E0E8F0"
+                        FontSize="13" Padding="12,4"
+                        FontFamily="{StaticResource Phosphor}">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <TextBlock Text="&#x1F4C2;" FontSize="14"/>
+                        <TextBlock Text="打开文件夹"/>
+                    </StackPanel>
+                </Button>
+                <TextBlock Text="{Binding StatusText}" Foreground="#8AB4F8"
+                           FontSize="12" VerticalAlignment="Center"
+                           MaxWidth="400" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
         </Border>
 
-        <!-- 工具栏 -->
+        <!-- 右下缩放工具栏 -->
         <Border Background="#CC0D1B2A" CornerRadius="8" Padding="10,6"
                 HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="12"
                 IsHitTestVisible="True">
@@ -69,13 +89,16 @@
                 <TextBlock Text="{Binding ZoomLabel}" Foreground="#8AB4F8"
                            FontSize="13" VerticalAlignment="Center"/>
                 <Button Width="30" Height="30" Click="ZoomIn_Click"
-                        Background="#2A5A8C" Foreground="#E0E8F0" FontSize="16" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                        Background="#2A5A8C" Foreground="#E0E8F0" FontSize="16"
+                        HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                         FontFamily="{StaticResource Phosphor}" Content="&#xE3D4;"/>
                 <Button Width="30" Height="30" Click="ZoomOut_Click"
-                        Background="#2A5A8C" Foreground="#E0E8F0" FontSize="16" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                        Background="#2A5A8C" Foreground="#E0E8F0" FontSize="16"
+                        HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                         FontFamily="{StaticResource Phosphor}" Content="&#xE32A;"/>
                 <Button Width="30" Height="30" Click="Reset_Click"
-                        Background="#2A5A8C" Foreground="#E0E8F0" FontSize="14" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                        Background="#2A5A8C" Foreground="#E0E8F0" FontSize="14"
+                        HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                         FontFamily="{StaticResource Phosphor}" Content="&#xE038;"/>
             </StackPanel>
         </Border>
