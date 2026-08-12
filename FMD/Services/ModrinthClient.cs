@@ -113,4 +113,23 @@ public class ModrinthClient
 
         return result;
     }
+
+    /// <summary>
+    /// 按 slug（或 project ID）查找单个项目。SHA1 未命中时的兜底方案。
+    /// </summary>
+    public async Task<ModrinthProject?> TryGetProjectBySlugAsync(string slug)
+    {
+        try
+        {
+            await Task.Delay(RequestDelay);
+            var response = await _http.GetAsync($"{BaseUrl}/project/{Uri.EscapeDataString(slug)}");
+            if (!response.IsSuccessStatusCode) return null;
+            return await response.Content.ReadFromJsonAsync<ModrinthProject>();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"  [API] Slug lookup '{slug}' error: {ex.Message}");
+            return null;
+        }
+    }
 }

@@ -161,6 +161,82 @@ public class ModAnalyzer
             results.Add(output);
         }
 
+        // ═══ Slug 兜底：SHA1 未命中的 mod 尝试用本地 modId / modName 查找项目 ═══
+        for (int i = 0; i < results.Count; i++)
+        {
+            var result = results[i];
+            if (!string.IsNullOrEmpty(result.Id)) continue;
+            var meta = jarInfos[i].Meta;
+            if (meta == null) continue;
+
+            // 候选 slug：本地 modId、modName 转 slug
+            var candidates = new List<string>();
+            if (!string.IsNullOrEmpty(meta.ModId))
+            {
+                candidates.Add(meta.ModId);
+                // camelCase → kebab-case: "sophisticatedBackpacks" → "sophisticated-backpacks"
+                var slugified = System.Text.RegularExpressions.Regex.Replace(meta.ModId, "([a-z])([A-Z])", "$1-$2").ToLowerInvariant();
+                if (slugified != meta.ModId) candidates.Add(slugified);
+            }
+            if (!string.IsNullOrEmpty(meta.ModName))
+            {
+                var nameSlug = meta.ModName.ToLowerInvariant().Replace(' ', '-');
+                if (!candidates.Contains(nameSlug)) candidates.Add(nameSlug);
+            }
+
+            ModrinthProject? foundProject = null;
+            foreach (var slug in candidates)
+            {
+                foundProject = await _client.TryGetProjectBySlugAsync(slug);
+                if (foundProject != null && VerifyProjectMatch(foundProject, meta))
+                    break;
+                foundProject = null;
+            }
+
+            if (foundProject != null)
+            {
+                result.Id = foundProject.Id;
+                result.ModName = foundProject.Title;
+                result.ModIconUrl = foundProject.IconUrl;
+                result.ModChineseName = _wiki.Lookup(foundProject.Slug)
+                    ?? (foundProject.Title != null ? _wiki.LookupByName(foundProject.Title) : null);
+                result.CompatibleLoaders = foundProject.Loaders
+                    .Select(l => LoaderMap.TryGetValue(l, out var m) ? m : l).ToList();
+                result.CompatibleMcVersions = foundProject.GameVersions;
+
+                Console.WriteLine($"    ↳ Slug fallback hit: {foundProject.Slug} → {foundProject.Title}");
+            }
+        }
+
+        // ═══ 依赖 ID 翻译：本地 modId → Modrinth 项目 ID ═══
+        var modIdToProjectId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < results.Count; i++)
+        {
+            var meta = jarInfos[i].Meta;
+            if (meta?.ModId == null) continue;
+            var projectId = results[i].Id;
+            if (string.IsNullOrEmpty(projectId)) continue;
+            modIdToProjectId[meta.ModId] = projectId;
+        }
+
+        foreach (var result in results)
+        {
+            for (int j = 0; j < result.Dependencies.Count; j++)
+            {
+                var dep = result.Dependencies[j];
+                if (modIdToProjectId.TryGetValue(dep.Id, out var translatedId))
+                {
+                    var targetName = results.FirstOrDefault(r => r.Id == translatedId)?.ModName;
+                    result.Dependencies[j] = new DependencyInfo
+                    {
+                        Id = translatedId,
+                        Name = targetName ?? dep.Name,
+                        VersionRange = dep.VersionRange
+                    };
+                }
+            }
+        }
+
         return results;
     }
 
@@ -168,5 +244,31 @@ public class ModAnalyzer
     {
         using var stream = File.OpenRead(filePath);
         return Convert.ToHexString(SHA1.HashData(stream)).ToLowerInvariant();
+    }
+
+    /// <summary>验证 slug 查到的项目是否与本地元数据匹配，防止同名不同物。</summary>
+    private static bool VerifyProjectMatch(ModrinthProject project, JarMetadata meta)
+    {
+        // 1. 加载器必须兼容：本地已知 loader 必须在项目支持的 loader 列表中
+        if (!string.IsNullOrEmpty(meta.LoaderType))
+        {
+            var projectLoaders = project.Loaders
+                .Select(l => LoaderMap.TryGetValue(l, out var m) ? m : l)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!projectLoaders.Contains(meta.LoaderType))
+                return false;
+        }
+
+        // 2. 名称至少有一个方向包含对方（宽松匹配）
+        if (!string.IsNullOrEmpty(meta.ModName) && !string.IsNullOrEmpty(project.Title))
+        {
+            var local = meta.ModName.Replace(" ", "").Replace("-", "").Replace("_", "");
+            var remote = project.Title.Replace(" ", "").Replace("-", "").Replace("_", "");
+            if (!local.Contains(remote, StringComparison.OrdinalIgnoreCase) &&
+                !remote.Contains(local, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        return true;
     }
 }

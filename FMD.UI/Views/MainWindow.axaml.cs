@@ -56,17 +56,57 @@ public partial class MainWindow : Window
         SmallGridLayer.Width = SmallGridLayer.Height = 100000;
         BigGridLayer.Width = BigGridLayer.Height = 100000;
 
-        // 初始化变换（复用实例）
+        // 初始化变换
+        // Mod/箭头层：缩放 + 平移
         var tg = new TransformGroup { Children = { _scaleXform, _translateXform } };
+        // 网格层：额外偏移 -50000，使网格向四个方向延伸（而非仅右下）
+        var gridOffset = new TranslateTransform(-50000, -50000);
+        var gridTg = new TransformGroup { Children = { gridOffset, _scaleXform, _translateXform } };
+
         SmallGridLayer.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left;
         SmallGridLayer.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top;
         BigGridLayer.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left;
         BigGridLayer.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top;
-        foreach (var layer in new Visual[] { SmallGridLayer, BigGridLayer, ModCanvas, ArrowCanvas })
+
+        foreach (var layer in new Visual[] { ModCanvas, ArrowCanvas })
         {
             layer.RenderTransformOrigin = RelativePoint.TopLeft;
             layer.RenderTransform = tg;
         }
+        foreach (var layer in new Visual[] { SmallGridLayer, BigGridLayer })
+        {
+            layer.RenderTransformOrigin = RelativePoint.TopLeft;
+            layer.RenderTransform = gridTg;
+        }
+
+        // ═══ 网格背景 ═══
+        // 小网格：40px 间距，细线
+        SmallGridLayer.Background = new DrawingBrush
+        {
+            TileMode = TileMode.Tile,
+            Stretch = Stretch.None,
+            DestinationRect = new RelativeRect(0, 0, 40, 40, RelativeUnit.Absolute),
+            Drawing = new GeometryDrawing
+            {
+                Brush = Brushes.Transparent,
+                Pen = new Pen(new SolidColorBrush(Color.FromRgb(42, 90, 140)), 0.5),
+                Geometry = new RectangleGeometry(new Rect(0, 0, 40, 40))
+            }
+        };
+
+        // 大网格：200px 间距，粗线
+        BigGridLayer.Background = new DrawingBrush
+        {
+            TileMode = TileMode.Tile,
+            Stretch = Stretch.None,
+            DestinationRect = new RelativeRect(0, 0, 200, 200, RelativeUnit.Absolute),
+            Drawing = new GeometryDrawing
+            {
+                Brush = Brushes.Transparent,
+                Pen = new Pen(new SolidColorBrush(Color.FromRgb(58, 106, 156)), 1),
+                Geometry = new RectangleGeometry(new Rect(0, 0, 200, 200))
+            }
+        };
 
         _lastScreenPos = new Point(RootGrid.Bounds.Width / 2, RootGrid.Bounds.Height / 2);
         _lastWorldPos = ScreenToWorld(_lastScreenPos);
@@ -202,11 +242,55 @@ public partial class MainWindow : Window
 
             RenderMods(results);
             _vm.StatusText = $"已加载 {results.Count} 个 Mod";
+
+            // 写入 last.log
+            WriteLastLog(folderPath, results);
         }
         catch (Exception ex)
         {
             _vm.StatusText = $"分析失败: {ex.Message}";
         }
+    }
+
+    private static void WriteLastLog(string folderPath, List<ModOutputModel> results)
+    {
+        try
+        {
+            var logPath = Path.Combine(AppContext.BaseDirectory, "last.log");
+            using var w = new StreamWriter(logPath, false, System.Text.Encoding.UTF8);
+            w.WriteLine($"=== FMD Analysis Log ===");
+            w.WriteLine($"Time: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            w.WriteLine($"Folder: {folderPath}");
+            w.WriteLine($"Total mods: {results.Count}");
+            w.WriteLine();
+
+            var hit = results.Where(m => !string.IsNullOrEmpty(m.Id)).ToList();
+            var miss = results.Where(m => string.IsNullOrEmpty(m.Id)).ToList();
+            w.WriteLine($"[Modrinth Hits] {hit.Count}");
+            foreach (var m in hit)
+            {
+                var icon = string.IsNullOrEmpty(m.ModIconUrl) ? "✗" : "✓";
+                var cn = m.ModChineseName ?? "-";
+                var deps = m.Dependencies.Count > 0
+                    ? string.Join(", ", m.Dependencies.Select(d => d.Name ?? d.Id))
+                    : "-";
+                w.WriteLine($"  {icon}icon [{m.CompatibleLoaders.FirstOrDefault() ?? "?"}] {m.ModName} v{m.ModVersion} | CN: {cn}");
+                w.WriteLine($"    file: {m.FileName}");
+                w.WriteLine($"    id: {m.Id} | deps: {deps}");
+            }
+
+            w.WriteLine();
+            w.WriteLine($"[Modrinth Misses] {miss.Count}");
+            foreach (var m in miss)
+            {
+                var loader = m.CompatibleLoaders.FirstOrDefault() ?? "?";
+                w.WriteLine($"  [{loader}] {m.ModName ?? m.FileName}");
+            }
+
+            w.WriteLine();
+            w.WriteLine("=== End ===");
+        }
+        catch { /* 日志写入失败不影响主流程 */ }
     }
 
     // ═══ 渲染 ═══
@@ -258,7 +342,6 @@ public partial class MainWindow : Window
     private Canvas CreateModBox(ModBoxViewModel box)
     {
         const double s = ModBoxViewModel.BoxSize;
-        const double labelH = 22;
         var color = HashColor(box.Data.ModName ?? box.Data.FileName);
 
         // 方块（先加，在下层）
@@ -269,40 +352,37 @@ public partial class MainWindow : Window
             Width = s, Height = s
         };
 
+        // 方块内容：首字母（底层）+ 图标（上层，加载失败则透明露出首字母）
+        var initials = GetInitials(box.Data);
+        var contentGrid = new Grid { Width = s, Height = s };
+        contentGrid.Children.Add(new TextBlock
+        {
+            Text = initials, FontSize = 20, FontWeight = FontWeight.Bold,
+            Foreground = new SolidColorBrush(Colors.White),
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
+            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
+        });
         if (!string.IsNullOrEmpty(box.Data.ModIconUrl))
         {
             var img = new Image { Stretch = Stretch.UniformToFill, Width = s, Height = s };
             _ = LoadImageAsync(img, box.Data.ModIconUrl);
-            bg.Child = img;
+            contentGrid.Children.Add(img);
         }
-        else
-        {
-            var initials = box.Data.FileName.Length > 0
-                ? box.Data.FileName[..Math.Min(2, box.Data.FileName.Length)].ToUpper() : "??";
-            bg.Child = new TextBlock
-            {
-                Text = initials, FontSize = 20, FontWeight = FontWeight.Bold,
-                Foreground = new SolidColorBrush(Colors.White),
-                HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
-                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
-            };
-        }
+        bg.Child = contentGrid;
 
         Canvas.SetLeft(bg, box.X);
         Canvas.SetTop(bg, box.Y);
 
-        // 名称标签（后加，在上层，自适应上下）
+        // 名称标签（始终在方块下方）
         var lbl = new TextBlock
         {
             Text = box.DisplayName,
             FontSize = 10, Foreground = new SolidColorBrush(Color.FromRgb(192, 208, 224)),
             TextAlignment = TextAlignment.Center, Width = s,
-            TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxHeight = labelH,
-            Background = new SolidColorBrush(Color.FromArgb(200, 13, 29, 46)) // 半透明深蓝背景
+            TextWrapping = TextWrapping.Wrap,
+            Background = new SolidColorBrush(Color.FromArgb(200, 13, 29, 46))
         };
-        var labelY = box.Y - labelH - 2;
-        if (labelY < 0) labelY = box.Y + s + 2; // 空间不够就放下面
+        var labelY = box.Y + s + 2;
         Canvas.SetLeft(lbl, box.X);
         Canvas.SetTop(lbl, labelY);
 
@@ -331,10 +411,8 @@ public partial class MainWindow : Window
             {
                 Canvas.SetLeft(bg, box.X);
                 Canvas.SetTop(bg, box.Y);
-                var ly = box.Y - labelH - 2;
-                if (ly < 0) ly = box.Y + s + 2;
                 Canvas.SetLeft(lbl, box.X);
-                Canvas.SetTop(lbl, ly);
+                Canvas.SetTop(lbl, box.Y + s + 2);
             }
         };
 
@@ -360,6 +438,20 @@ public partial class MainWindow : Window
             img.Source = new Avalonia.Media.Imaging.Bitmap(m);
         }
         catch { }
+    }
+
+    /// <summary>取方块内显示的文字：中文名前两字 → 英文名前两字母</summary>
+    private static string GetInitials(ModOutputModel data)
+    {
+        // 第一源：中文名
+        if (!string.IsNullOrEmpty(data.ModChineseName))
+            return data.ModChineseName[..Math.Min(2, data.ModChineseName.Length)];
+
+        // 第二源：英文名
+        if (!string.IsNullOrEmpty(data.ModName))
+            return data.ModName[..Math.Min(2, data.ModName.Length)];
+
+        return "??";
     }
 
     private static Color HashColor(string input)
