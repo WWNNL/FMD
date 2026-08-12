@@ -33,7 +33,7 @@ public partial class MainWindow : Window
     private ModBoxViewModel? _dragging;
     private Point _dragStartPos;
     private double _dragStartX, _dragStartY;
-    private readonly List<Avalonia.Controls.Shapes.Line> _lines = [];
+    private readonly List<Avalonia.Controls.Shapes.Path> _lines = [];
     private int _zCounter;
 
     public MainWindow()
@@ -312,31 +312,96 @@ public partial class MainWindow : Window
             ModCanvas.Children.Add(CreateModBox(box));
         }
 
-        // 依赖连线
+        // 依赖连线（贝塞尔曲线 + 箭头）：用 Source 方块同色
         foreach (var box in _vm.ModBoxes)
         {
+            var srcColor = HashColor(box.Data.ModName ?? box.Data.FileName);
             foreach (var dep in box.Data.Dependencies)
             {
                 if (!idToBox.TryGetValue(dep.Id, out var target)) continue;
                 var conn = new ConnectionViewModel(box, target);
                 _vm.Connections.Add(conn);
-                var line = new Avalonia.Controls.Shapes.Line
+                var strokeBrush = new SolidColorBrush(srcColor);
+
+                var curve = new Avalonia.Controls.Shapes.Path
                 {
-                    Stroke = new SolidColorBrush(Color.FromRgb(90, 130, 180)),
+                    Stroke = strokeBrush,
                     StrokeThickness = 1.5,
-                    StartPoint = new Point(conn.X1, conn.Y1),
-                    EndPoint = new Point(conn.X2, conn.Y2),
+                    StrokeLineCap = PenLineCap.Round,
                     IsHitTestVisible = false
                 };
-                ArrowCanvas.Children.Add(line);
-                _lines.Add(line);
+                var arrow = new Avalonia.Controls.Shapes.Polygon
+                {
+                    Fill = strokeBrush,
+                    IsHitTestVisible = false
+                };
+                // 箭头后加 → 显示在曲线上方
+                ArrowCanvas.Children.Add(curve);
+                ArrowCanvas.Children.Add(arrow);
                 conn.PropertyChanged += (_, _) =>
                 {
-                    line.StartPoint = new Point(conn.X1, conn.Y1);
-                    line.EndPoint = new Point(conn.X2, conn.Y2);
+                    UpdateBezierCurve(curve, conn);
+                    UpdateArrowHead(arrow, conn);
                 };
+                UpdateBezierCurve(curve, conn);
+                UpdateArrowHead(arrow, conn);
             }
         }
+    }
+
+    /// <summary>根据两端坐标重建三次贝塞尔曲线的 Path 数据。</summary>
+    private static void UpdateBezierCurve(Avalonia.Controls.Shapes.Path path, ConnectionViewModel conn)
+    {
+        var p0 = new Point(conn.X1, conn.Y1);
+        var p3 = new Point(conn.X2, conn.Y2);
+        // 控制点沿「两端连线方向」偏移：曲线从中心向目标方向平滑出/入
+        // 距离 = 两中心距离的一半（最少 40，避免短连线变成直线）
+        var dist = Math.Sqrt((p3.X - p0.X) * (p3.X - p0.X) + (p3.Y - p0.Y) * (p3.Y - p0.Y));
+        var handle = Math.Max(40, dist / 2);
+        var dirX = dist > 1e-6 ? (p3.X - p0.X) / dist : 1.0;
+        var dirY = dist > 1e-6 ? (p3.Y - p0.Y) / dist : 0.0;
+        var p1 = new Point(p0.X + dirX * handle, p0.Y + dirY * handle);
+        var p2 = new Point(p3.X - dirX * handle, p3.Y - dirY * handle);
+
+        var figure = new PathFigure { StartPoint = p0, IsClosed = false };
+        figure.Segments!.Add(new BezierSegment { Point1 = p1, Point2 = p2, Point3 = p3 });
+        var geometry = new PathGeometry();
+        geometry.Figures!.Add(figure);
+        path.Data = geometry;
+    }
+
+    /// <summary>
+    /// 在贝塞尔曲线上放置一个三角形箭头，箭头尖端贴住目标方块边框。
+    /// 曲线两端仍是方块中心，箭头独立渲染，沿末端切线方向停在 Target 边缘。
+    /// </summary>
+    private static void UpdateArrowHead(Avalonia.Controls.Shapes.Polygon polygon, ConnectionViewModel conn)
+    {
+        var p0 = new Point(conn.X1, conn.Y1);
+        var p3 = new Point(conn.X2, conn.Y2);
+        var dist = Math.Sqrt((p3.X - p0.X) * (p3.X - p0.X) + (p3.Y - p0.Y) * (p3.Y - p0.Y));
+        var handle = Math.Max(40, dist / 2);
+        var dirX = dist > 1e-6 ? (p3.X - p0.X) / dist : 1.0;
+        var dirY = dist > 1e-6 ? (p3.Y - p0.Y) / dist : 0.0;
+
+        // 末端切线方向 = Source→Target 方向（与曲线控制点方向一致）
+        var tangent = new Point(dirX, dirY);
+        var normal = new Point(-tangent.Y, tangent.X);
+
+        // 箭头尖端：沿「远离 Source」方向的射线与正方形边框的交点
+        const double arrowLen = 10;
+        const double arrowHalfWidth = 5;
+        const double half = ModBoxViewModel.BoxSize / 2.0;
+        // 沿 tangent 反方向（远离 Source）的最大允许距离 = half / max(|dx|, |dy|)
+        var absX = Math.Abs(tangent.X);
+        var absY = Math.Abs(tangent.Y);
+        var denom = Math.Max(absX, absY);
+        var edgeOffset = denom > 1e-6 ? half / denom : half;
+        var tip = new Point(p3.X - tangent.X * edgeOffset, p3.Y - tangent.Y * edgeOffset);
+        var baseMid = new Point(tip.X - tangent.X * arrowLen, tip.Y - tangent.Y * arrowLen);
+        var aLeft = new Point(baseMid.X + normal.X * arrowHalfWidth, baseMid.Y + normal.Y * arrowHalfWidth);
+        var aRight = new Point(baseMid.X - normal.X * arrowHalfWidth, baseMid.Y - normal.Y * arrowHalfWidth);
+
+        polygon.Points = [tip, aLeft, aRight];
     }
 
     private Canvas CreateModBox(ModBoxViewModel box)
@@ -398,10 +463,36 @@ public partial class MainWindow : Window
                 _dragStartX = box.X;
                 _dragStartY = box.Y;
                 BringToFront(c);
+                // 捕获指针，确保快速移出方块后仍能收到 Move / Release
+                e.Pointer.Capture(bg);
                 e.Handled = true;
             }
         };
-        bg.PointerReleased += (_, _) => { if (_dragging == box) _dragging = null; };
+        bg.PointerReleased += (_, e) =>
+        {
+            if (_dragging == box) _dragging = null;
+            if (e.Pointer.Captured == bg) e.Pointer.Capture(null);
+        };
+
+        // label 也允许拖拽（点在名称文字上时）
+        lbl.PointerPressed += (_, e) =>
+        {
+            if (e.GetCurrentPoint(lbl).Properties.IsLeftButtonPressed)
+            {
+                _dragging = box;
+                _dragStartPos = e.GetPosition(ModCanvas);
+                _dragStartX = box.X;
+                _dragStartY = box.Y;
+                BringToFront(c);
+                e.Pointer.Capture(lbl);
+                e.Handled = true;
+            }
+        };
+        lbl.PointerReleased += (_, e) =>
+        {
+            if (_dragging == box) _dragging = null;
+            if (e.Pointer.Captured == lbl) e.Pointer.Capture(null);
+        };
 
         // 位置绑定
         box.PropertyChanged += (_, e) =>
