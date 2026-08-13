@@ -42,8 +42,10 @@ class Program
 
         Console.WriteLine();
 
-        // 创建客户端和分析器
-        var client = new ModrinthClient();
+// 创建客户端和分析器
+        var cache = new CacheStore();
+        cache.Load();
+        var client = new ModrinthClient(verbose: true, cache: cache);
         var analyzer = new ModAnalyzer(client, wikiDb);
 
         // 执行分析
@@ -51,6 +53,10 @@ class Program
         Console.WriteLine();
 
         var results = await analyzer.AnalyzeAsync(folderPath);
+
+        // 保存缓存
+        cache.Save();
+        Console.WriteLine($"[Info] Cache saved: {cache.FilePath}");
 
         // 输出结果
         var output = new ModOutputRoot { Mods = results };

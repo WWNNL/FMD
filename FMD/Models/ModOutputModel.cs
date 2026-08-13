@@ -20,6 +20,10 @@ public class ModOutputModel
     [JsonPropertyName("id")]
     public string? Id { get; set; }
 
+    /// <summary>是否为「缺失前置」：被本地图中的 mod 依赖、但本地 jar 缺失的虚拟 mod。仅用于 UI 半透明渲染。</summary>
+    [JsonPropertyName("isMissingDep")]
+    public bool IsMissingDep { get; set; }
+
     /// <summary>文件名（如 jei-1.20.1-15.2.0.27.jar）</summary>
     [JsonPropertyName("fileName")]
     public string FileName { get; set; } = "";

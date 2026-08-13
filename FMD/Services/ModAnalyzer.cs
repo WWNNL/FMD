@@ -9,6 +9,9 @@ public class ModAnalyzer
     private readonly WikiDatabase _wiki;
     private readonly JarMetadataReader _jarReader;
 
+    /// <summary>最近一次分析的统计信息。</summary>
+    public AnalyzeStats LastStats { get; private set; } = new();
+
     private static readonly Dictionary<string, string> LoaderMap = new(StringComparer.OrdinalIgnoreCase)
     {
         ["forge"] = "Forge", ["fabric"] = "Fabric", ["neoforge"] = "NeoForge",
@@ -38,6 +41,9 @@ public class ModAnalyzer
             onProgress?.Invoke(done, total, msg);
         }
 
+        // 重置本次会话统计
+        _client.ResetStats();
+
         if (!Directory.Exists(folderPath))
         {
             Console.Error.WriteLine($"[Error] Directory not found: {folderPath}");
@@ -48,6 +54,7 @@ public class ModAnalyzer
         var total = jarPaths.Length;
         Console.WriteLine($"[Info] Found {total} .jar files");
         Report(0, total, "计算 SHA1...");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
 
         // ═══ 第一遍：计算所有 SHA1 + 读取本地元数据 ═══
         var jarInfos = new List<(string Path, string FileName, string Sha1, JarMetadata? Meta)>();
@@ -121,6 +128,28 @@ public class ModAnalyzer
                     }
                 }
 
+                // 补齐本地 mods.toml 声明的 required 依赖（Modrinth 漏标的也补上）
+                if (info.Meta != null)
+                {
+                    var existing = new HashSet<string>(
+                        output.Dependencies.Select(d => d.Id),
+                        StringComparer.OrdinalIgnoreCase);
+                    foreach (var dep in info.Meta.Dependencies)
+                    {
+                        if (!string.Equals(dep.DependencyType, "required", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (string.IsNullOrEmpty(dep.ModId)) continue;
+                        if (ExcludedDeps.Contains(dep.ModId)) continue;
+                        if (existing.Contains(dep.ModId)) continue;
+                        output.Dependencies.Add(new DependencyInfo
+                        {
+                            Id = dep.ModId,
+                            Name = dep.ModId,
+                            VersionRange = dep.VersionRange
+                        });
+                    }
+                }
+
                 Console.WriteLine($"    ✓ [{(output.CompatibleLoaders.Count > 0 ? string.Join(", ", output.CompatibleLoaders) : "?")}] MC [{(output.CompatibleMcVersions.Count > 0 ? string.Join(", ", output.CompatibleMcVersions) : "?")}] {output.ModName} v{output.ModVersion}");
             }
             else
@@ -136,7 +165,12 @@ public class ModAnalyzer
                     if (info.Meta.LoaderType != null)
                         output.CompatibleLoaders = [info.Meta.LoaderType];
                     foreach (var dep in info.Meta.Dependencies)
+                    {
+                        // 只保留 required 依赖；optional/embedded 不强制连线
+                        if (!string.Equals(dep.DependencyType, "required", StringComparison.OrdinalIgnoreCase))
+                            continue;
                         output.Dependencies.Add(new DependencyInfo { Id = dep.ModId, Name = dep.ModId, VersionRange = dep.VersionRange });
+                    }
 
                     Console.WriteLine($"    ⚠ Local [{output.CompatibleLoaders.FirstOrDefault() ?? "?"}] MC [{(output.CompatibleMcVersions.Count > 0 ? string.Join(", ", output.CompatibleMcVersions) : "?")}] {output.ModName ?? "?"}");
                 }
@@ -185,12 +219,19 @@ public class ModAnalyzer
             }
 
             ModrinthProject? foundProject = null;
-            foreach (var slug in candidates)
+            // 并发查所有候选 slug，取第一个匹配的
+            var t0 = System.Diagnostics.Stopwatch.StartNew();
+            var lookupResults = await _client.TryGetProjectsBySlugBatchAsync(candidates);
+            t0.Stop();
+            if (t0.ElapsedMilliseconds > 100)
+                Console.WriteLine($"    [Slug 慢] {result.FileName}: {t0.ElapsedMilliseconds}ms (candidates={candidates.Count})");
+            for (int k = 0; k < candidates.Count; k++)
             {
-                foundProject = await _client.TryGetProjectBySlugAsync(slug);
-                if (foundProject != null && VerifyProjectMatch(foundProject, meta))
+                if (lookupResults[k] != null && VerifyProjectMatch(lookupResults[k]!, meta))
+                {
+                    foundProject = lookupResults[k];
                     break;
-                foundProject = null;
+                }
             }
 
             if (foundProject != null)
@@ -236,6 +277,122 @@ public class ModAnalyzer
                 }
             }
         }
+
+        // ═══ 缺失前置补齐 ═══
+        // 收集本地已识别的 Modrinth 项目 ID + jar 本地 modId（兼容 slug 兜底场景）
+        var presentProjectIds = new HashSet<string>(
+            results.Where(r => r.Id != null).Select(r => r.Id!),
+            StringComparer.OrdinalIgnoreCase);
+        // 找出所有 required 依赖中、本地不存在的 Modrinth 项目 ID
+        var missingProjectIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var result in results)
+            foreach (var dep in result.Dependencies)
+                if (!string.IsNullOrEmpty(dep.Id) && !presentProjectIds.Contains(dep.Id))
+                    missingProjectIds.Add(dep.Id);
+
+        if (missingProjectIds.Count > 0)
+        {
+            Console.WriteLine($"[Info] Missing dependencies (not in local mods): {missingProjectIds.Count}");
+            // 已经有 allDepProjects；如果仍有缺失，再补查一次（防御性）
+            var needLookup = missingProjectIds.Where(id => !allDepProjects.ContainsKey(id)).ToList();
+            if (needLookup.Count > 0)
+            {
+                var extra = await _client.GetProjectsBatchAsync(needLookup);
+                foreach (var kv in extra) allDepProjects[kv.Key] = kv.Value;
+            }
+            // 对仍未在 allDepProjects 的 missingProjectId 尝试按 slug 查 Modrinth
+            // 处理「本地 modId 形式」依赖（例如 Sable 在 Modrinth 上 ID 是 T9PomCSv，但
+            // 本地 mods.toml 写的是 modId "sable"，否则会出现两个虚拟占位节点）
+            var slugIdMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var slugQueries = new List<(string OriginalId, List<string> Candidates)>();
+            foreach (var id in missingProjectIds)
+            {
+                if (allDepProjects.ContainsKey(id)) continue;
+                // 跳过明显是 Modrinth hash 的 ID（长度 8、base62 等）
+                if (id.Length > 32) continue;
+                var candidates = new List<string> { id };
+                var kebab = System.Text.RegularExpressions.Regex.Replace(id, "([a-z0-9])([A-Z])", "$1-$2").ToLowerInvariant();
+                if (kebab != id) candidates.Add(kebab);
+                slugQueries.Add((id, candidates));
+            }
+            // 并发查所有候选
+            var allSlugLookups = new List<(string Orig, List<string> Cands, ModrinthProject? Result)>();
+            foreach (var (orig, cands) in slugQueries)
+            {
+                var lookupResults = await _client.TryGetProjectsBySlugBatchAsync(cands);
+                for (int k = 0; k < cands.Count; k++)
+                    if (lookupResults[k] != null)
+                    {
+                        allSlugLookups.Add((orig, cands, lookupResults[k]));
+                        break;
+                    }
+            }
+            foreach (var (orig, _, proj) in allSlugLookups)
+            {
+                if (proj != null)
+                {
+                    slugIdMap[orig] = proj.Id;
+                    allDepProjects[proj.Id] = proj;
+                }
+            }
+            // 把依赖中 slug 形式的 dep.Id 替换成真实 Modrinth 项目 ID
+            if (slugIdMap.Count > 0)
+            {
+                foreach (var r in results)
+                    for (int i = 0; i < r.Dependencies.Count; i++)
+                        if (slugIdMap.TryGetValue(r.Dependencies[i].Id, out var realId))
+                            r.Dependencies[i] = new DependencyInfo
+                            {
+                                Id = realId,
+                                Name = allDepProjects[realId].Title,
+                                VersionRange = r.Dependencies[i].VersionRange
+                            };
+                // 重建 missingProjectIds：基于替换后的 Id
+                missingProjectIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var r in results)
+                    foreach (var dep in r.Dependencies)
+                        if (!string.IsNullOrEmpty(dep.Id) && !presentProjectIds.Contains(dep.Id))
+                            missingProjectIds.Add(dep.Id);
+            }
+            // 构造虚拟 ModOutputModel（用 Modrinth 项目信息填充，标记 IsMissingDep）
+            foreach (var missingId in missingProjectIds)
+            {
+                if (results.Any(r => string.Equals(r.Id, missingId, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                var proj = allDepProjects.GetValueOrDefault(missingId);
+                var missing = new ModOutputModel
+                {
+                    Id = missingId,
+                    FileName = proj?.Slug != null ? $"<missing: {proj.Slug}>" : $"<missing: {missingId}>",
+                    ModName = proj?.Title ?? missingId,
+                    ModIconUrl = proj?.IconUrl,
+                    ModChineseName = proj != null ? _wiki.Lookup(proj.Slug) : null,
+                    IsMissingDep = true,
+                };
+                if (proj != null)
+                {
+                    missing.CompatibleLoaders = proj.Loaders
+                        .Select(l => LoaderMap.TryGetValue(l, out var m) ? m : l).ToList();
+                    missing.CompatibleMcVersions = proj.GameVersions;
+                }
+                results.Add(missing);
+                presentProjectIds.Add(missingId);
+            }
+        }
+
+        // 计算本次分析统计
+        LastStats = new AnalyzeStats
+        {
+            TotalMods = results.Count,
+            LocalMods = results.Count(m => !m.IsMissingDep),
+            IdentifiedMods = results.Count(m => !string.IsNullOrEmpty(m.Id) && !m.IsMissingDep),
+            UnidentifiedMods = results.Count(m => string.IsNullOrEmpty(m.Id) && !m.IsMissingDep),
+            MissingDependencies = results.Count(m => m.IsMissingDep),
+            CacheHits = _client.CacheHits,
+            NetworkQueries = _client.NetworkQueries,
+        };
+        sw.Stop();
+        Console.WriteLine($"[Timing] AnalyzeAsync 总耗时: {sw.ElapsedMilliseconds} ms");
 
         return results;
     }

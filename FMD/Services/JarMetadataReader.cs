@@ -136,8 +136,8 @@ public class JarMetadataReader
         var lvMatch = Regex.Match(content, @"^\s*loaderVersion\s*=\s*""\[?([^,""]+)", RegexOptions.Multiline);
         if (lvMatch.Success) meta.LoaderVersionRange = lvMatch.Groups[1].Value;
 
-        // [[mods]] block
-        var modsMatch = Regex.Match(content, @"\[\[mods\]\]\s*\n((?:\s*[^\[].*\n?)*)", RegexOptions.Singleline);
+        // [[mods]] block（块以下一个 [[ 结束，避免吞掉后续 dependencies.xxx）
+        var modsMatch = Regex.Match(content, @"\[\[mods\]\]\s*\n(.*?)(?=\[\[|\z)", RegexOptions.Singleline);
         if (modsMatch.Success)
         {
             var block = modsMatch.Groups[1].Value;
@@ -150,11 +150,13 @@ public class JarMetadataReader
         }
 
         // [[dependencies.xxx]] → mc version + deps
-        foreach (Match dm in Regex.Matches(content, @"\[\[dependencies\.([^\]]+)\]\]\s*\n((?:\s*[^\[].*\n?)*)", RegexOptions.Singleline))
+        // 块以下一个 [[ 或文件结尾结束（非贪婪）
+        foreach (Match dm in Regex.Matches(content, @"\[\[dependencies\.([^\]]+)\]\]\s*\n(.*?)(?=\[\[|\z)", RegexOptions.Singleline))
         {
             var depName = dm.Groups[1].Value;
             var block = dm.Groups[2].Value;
             var depModId = ExtractTomlValue(block, "modId");
+            var depType = ExtractTomlValue(block, "type") ?? "required";
 
             if (depName == meta.ModId && depModId == "minecraft")
             {
@@ -165,7 +167,12 @@ public class JarMetadataReader
             if (depModId is "minecraft" or "forge" or "neoforge" or "javafml") continue;
 
             if (depName == meta.ModId && !string.IsNullOrEmpty(depModId))
-                meta.Dependencies.Add(new JarDependency { ModId = depModId!, VersionRange = ExtractTomlValue(block, "versionRange") });
+                meta.Dependencies.Add(new JarDependency
+                {
+                    ModId = depModId!,
+                    VersionRange = ExtractTomlValue(block, "versionRange"),
+                    DependencyType = depType
+                });
         }
 
         return string.IsNullOrEmpty(meta.ModId) ? null : meta;
@@ -246,4 +253,10 @@ public class JarMetadata
     public List<JarDependency> Dependencies { get; set; } = [];
 }
 
-public class JarDependency { public string ModId { get; set; } = ""; public string? VersionRange { get; set; } }
+public class JarDependency
+{
+    public string ModId { get; set; } = "";
+    public string? VersionRange { get; set; }
+    /// <summary>"required" / "optional" / "incompatible" / "embedded"。缺省按 required 处理（容错旧版 jar）。</summary>
+    public string DependencyType { get; set; } = "required";
+}

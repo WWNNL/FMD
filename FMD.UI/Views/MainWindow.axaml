@@ -43,13 +43,63 @@
                         FontSize="13" Padding="12,4"
                         FontFamily="{StaticResource Phosphor}">
                     <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock Text="&#x1F4C2;" FontSize="14"/>
+                        <TextBlock Text="&#x1F4C2;" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         <TextBlock Text="打开文件夹"/>
+                    </StackPanel>
+                </Button>
+                <Button Click="LoadMock_Click"
+                        Background="#2A5A8C" Foreground="#E0E8F0"
+                        FontSize="13" Padding="12,4"
+                        FontFamily="{StaticResource Phosphor}">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <TextBlock Text="&#xE2CA;" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <TextBlock Text="测试用例"/>
+                    </StackPanel>
+                </Button>
+                <Button Click="Clear_Click"
+                        Background="#8C2A2A" Foreground="#E0E8F0"
+                        FontSize="13" Padding="12,4"
+                        FontFamily="{StaticResource Phosphor}">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <TextBlock Text="&#xE038;" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <TextBlock Text="清空"/>
                     </StackPanel>
                 </Button>
                 <TextBlock Text="{Binding StatusText}" Foreground="#8AB4F8"
                            FontSize="12" VerticalAlignment="Center"
                            MaxWidth="400" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+        </Border>
+
+        <!-- 左下统计面板 -->
+        <Border Background="#CC0D1B2A" CornerRadius="8" Padding="12,8"
+                HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="12"
+                IsHitTestVisible="False">
+            <StackPanel Orientation="Vertical" Spacing="3">
+                <TextBlock Foreground="#8AB4F8" FontSize="12">
+                    <Run Text="总 Mod:"/>
+                    <Run Text="{Binding TotalMods}" FontWeight="Bold"/>
+                </TextBlock>
+                <TextBlock Foreground="#8AB4F8" FontSize="12">
+                    <Run Text="本地加载:"/>
+                    <Run Text="{Binding LocalMods}" FontWeight="Bold"/>
+                </TextBlock>
+                <TextBlock Foreground="#8AB4F8" FontSize="12">
+                    <Run Text="已识别:"/>
+                    <Run Text="{Binding IdentifiedMods}" FontWeight="Bold" Foreground="#6EE7A0"/>
+                    <Run Text="  未识别:"/>
+                    <Run Text="{Binding UnidentifiedMods}" FontWeight="Bold" Foreground="#E78A6E"/>
+                </TextBlock>
+                <TextBlock Foreground="#8AB4F8" FontSize="12">
+                    <Run Text="缺失依赖:"/>
+                    <Run Text="{Binding MissingDeps}" FontWeight="Bold" Foreground="#E7C46E"/>
+                </TextBlock>
+                <TextBlock Foreground="#8AB4F8" FontSize="12">
+                    <Run Text="缓存命中:"/>
+                    <Run Text="{Binding CacheHits}" FontWeight="Bold" Foreground="#6EE7A0"/>
+                    <Run Text="  HTTP 请求:"/>
+                    <Run Text="{Binding NetworkQueries}" FontWeight="Bold"/>
+                </TextBlock>
             </StackPanel>
         </Border>
 

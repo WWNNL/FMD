@@ -35,6 +35,10 @@ public partial class MainWindow : Window
     private double _dragStartX, _dragStartY;
     private readonly List<Avalonia.Controls.Shapes.Path> _lines = [];
     private int _zCounter;
+    /// <summary>所有 Mod 的名称标签引用，缩放变化时批量更新可见性以减少渲染开销。</summary>
+    private readonly Dictionary<ModBoxViewModel, TextBlock> _labels = [];
+    /// <summary>低于此缩放比例隐藏标签。</summary>
+    private const double LabelMinScale = 0.5;
 
     public MainWindow()
     {
@@ -120,6 +124,11 @@ public partial class MainWindow : Window
         _scaleXform.ScaleX = _scaleXform.ScaleY = _scale;
         _translateXform.X = _tx;
         _translateXform.Y = _ty;
+
+        // 缩放较小时隐藏标签：减少 TextBlock 渲染开销
+        var showLabels = _scale >= LabelMinScale;
+        foreach (var lbl in _labels.Values)
+            lbl.IsVisible = showLabels;
     }
 
     // ═══ 输入 ═══
@@ -218,30 +227,153 @@ public partial class MainWindow : Window
         await LoadModsAsync(folders[0].Path.LocalPath);
     }
 
-    private async Task LoadModsAsync(string folderPath)
+    private async void LoadMock_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
-        _vm.StatusText = "正在分析 Mod...";
+        await LoadMockAsync();
+    }
+
+    private void Clear_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        ClearCanvas();
+        ResetStats();
+        _vm.StatusText = "已清空";
+    }
+
+    private void ClearCanvas()
+    {
         ModCanvas.Children.Clear();
         ArrowCanvas.Children.Clear();
         _vm.ModBoxes.Clear();
         _vm.Connections.Clear();
         _lines.Clear();
+        _labels.Clear();
+    }
+
+    private void ResetStats()
+    {
+        _vm.TotalMods = 0;
+        _vm.LocalMods = 0;
+        _vm.IdentifiedMods = 0;
+        _vm.UnidentifiedMods = 0;
+        _vm.MissingDeps = 0;
+        _vm.CacheHits = 0;
+        _vm.NetworkQueries = 0;
+    }
+
+    private async Task LoadMockAsync()
+    {
+        _vm.StatusText = "加载测试数据...";
+        ClearCanvas();
 
         try
         {
-            var results = await Task.Run(async () =>
+            // 异步一下，避免阻塞 UI 线程
+            var results = await Task.Run(() => BuildMockData());
+            RenderMods(results);
+            _vm.StatusText = $"测试数据：{results.Count} 个 Mod";
+
+            // 统计（mock 无网络和缓存）
+            _vm.TotalMods = results.Count;
+            _vm.LocalMods = results.Count(m => !m.IsMissingDep);
+            _vm.IdentifiedMods = results.Count(m => !string.IsNullOrEmpty(m.Id) && !m.IsMissingDep);
+            _vm.UnidentifiedMods = results.Count(m => string.IsNullOrEmpty(m.Id) && !m.IsMissingDep);
+            _vm.MissingDeps = results.Count(m => m.IsMissingDep);
+            _vm.CacheHits = 0;
+            _vm.NetworkQueries = 0;
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"测试数据加载失败: {ex.Message}";
+        }
+    }
+
+    /// <summary>构造一组用于 UI 调试的 mock Mod + 依赖关系。</summary>
+    private static List<ModOutputModel> BuildMockData()
+    {
+        var mods = new List<ModOutputModel>
+        {
+            // ── 命中的 mod（Modrinth 识别成功）──
+            new() { Id = "AAA001", FileName = "jei-1.20.1.jar",           ModName = "Just Enough Items", ModVersion = "15.2.0.27", CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            new() { Id = "AAA002", FileName = "jade-1.20.1.jar",           ModName = "Jade",              ModVersion = "11.6.0",     CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            new() { Id = "AAA003", FileName = "wthit-1.20.1.jar",          ModName = "WTHIT",             ModVersion = "8.4.0",      CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            new() { Id = "AAA004", FileName = "create-1.20.1.jar",         ModName = "Create",            ModVersion = "6.0.0",      CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            new() { Id = "AAA005", FileName = "flywheel-1.20.1.jar",       ModName = "Flywheel",          ModVersion = "0.6.10",     CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            new() { Id = "AAA006", FileName = "createaddition-1.20.1.jar", ModName = "Create Crafts & Additions", ModVersion = "1.2.1", CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            new() { Id = "AAA007", FileName = "sodium-1.20.1.jar",         ModName = "Sodium",            ModVersion = "0.5.8",      CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Fabric"] },
+            new() { Id = "AAA008", FileName = "lithium-1.20.1.jar",        ModName = "Lithium",           ModVersion = "0.11.2",     CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Fabric"] },
+            new() { Id = "AAA009", FileName = "fabric-api-1.20.1.jar",     ModName = "Fabric API",        ModVersion = "0.92.0",     CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Fabric"] },
+            new() { Id = "AAA010", FileName = "architectury-1.20.1.jar",   ModName = "Architectury",      ModVersion = "8.0.0",      CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Fabric"] },
+
+            // ── 缺失前置（被依赖但本地无 jar）：正常 Modrinth 项目 ID + IsMissingDep=true，UI 半透明 ──
+            new() { Id = "MISSING1", FileName = "<missing: cloth-config>",          ModName = "Cloth Config",       IsMissingDep = true, CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            new() { Id = "MISSING2", FileName = "<missing: kubejs>",                ModName = "KubeJS",             IsMissingDep = true, CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            new() { Id = "MISSING3", FileName = "<missing: roughly-enough-items>",   ModName = "Roughly Enough Items", IsMissingDep = true, CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Fabric"] },
+        };
+
+        // 依赖关系：key 是依赖方 Id，value 是被依赖方 Id 列表
+        var depMap = new Dictionary<string, string[]>
+        {
+            ["AAA002"] = ["AAA001"],   // Jade → JEI
+            ["AAA003"] = ["AAA001"],   // WTHIT → JEI
+            ["AAA005"] = ["AAA004"],   // Flywheel → Create
+            ["AAA006"] = ["AAA004"],   // Create Crafts & Additions → Create
+            ["AAA006"] = ["MISSING1"], // Create Crafts & Additions → Cloth Config（缺失前置）
+            ["AAA006"] = ["MISSING2"], // Create Crafts & Additions → KubeJS（缺失前置）
+            ["AAA008"] = ["AAA007"],   // Lithium → Sodium
+            ["AAA008"] = ["AAA009"],   // Lithium → Fabric API
+            ["AAA008"] = ["MISSING3"], // Lithium → Roughly Enough Items（缺失前置）
+            ["AAA007"] = ["AAA009"],   // Sodium → Fabric API
+            ["AAA010"] = ["AAA009"],   // Architectury → Fabric API
+        };
+
+        foreach (var kv in depMap)
+        {
+            var key = kv.Key;
+            string ownerId = key;
+            foreach (var depId in kv.Value)
             {
-                var client = new ModrinthClient(verbose: false);
+                var owner = mods.First(x => x.Id == ownerId);
+                var target = mods.First(x => x.Id == depId);
+                owner.Dependencies.Add(new DependencyInfo { Id = depId, Name = target.ModName });
+            }
+        }
+
+        return mods;
+    }
+
+    private async Task LoadModsAsync(string folderPath)
+    {
+        _vm.StatusText = "正在分析 Mod...";
+        ClearCanvas();
+
+        try
+        {
+            var (results, stats) = await Task.Run(async () =>
+            {
+                var cache = new CacheStore();
+                cache.Load();
+                var client = new ModrinthClient(verbose: false, cache: cache);
                 var analyzer = new ModAnalyzer(client, _wiki);
-                return await analyzer.AnalyzeAsync(folderPath, (done, total, msg) =>
+                var result = await analyzer.AnalyzeAsync(folderPath, (done, total, msg) =>
                 {
                     Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
                         _vm.StatusText = $"[{done}/{total}] {msg}");
                 });
+                cache.Save();
+                return (result, analyzer.LastStats);
             });
 
             RenderMods(results);
             _vm.StatusText = $"已加载 {results.Count} 个 Mod";
+
+            // 更新统计面板
+            _vm.TotalMods = stats.TotalMods;
+            _vm.LocalMods = stats.LocalMods;
+            _vm.IdentifiedMods = stats.IdentifiedMods;
+            _vm.UnidentifiedMods = stats.UnidentifiedMods;
+            _vm.MissingDeps = stats.MissingDependencies;
+            _vm.CacheHits = stats.CacheHits;
+            _vm.NetworkQueries = stats.NetworkQueries;
 
             // 写入 last.log
             WriteLastLog(folderPath, results);
@@ -312,7 +444,7 @@ public partial class MainWindow : Window
             ModCanvas.Children.Add(CreateModBox(box));
         }
 
-        // 依赖连线（贝塞尔曲线 + 箭头）：用 Source 方块同色
+        // 依赖连线（直线 + 箭头）：用 Source 方块同色
         foreach (var box in _vm.ModBoxes)
         {
             var srcColor = HashColor(box.Data.ModName ?? box.Data.FileName);
@@ -326,7 +458,7 @@ public partial class MainWindow : Window
                 var curve = new Avalonia.Controls.Shapes.Path
                 {
                     Stroke = strokeBrush,
-                    StrokeThickness = 1.5,
+                    StrokeThickness = 2,
                     StrokeLineCap = PenLineCap.Round,
                     IsHitTestVisible = false
                 };
@@ -335,68 +467,75 @@ public partial class MainWindow : Window
                     Fill = strokeBrush,
                     IsHitTestVisible = false
                 };
-                // 箭头后加 → 显示在曲线上方
+                // 箭头后加 → 显示在直线上方
                 ArrowCanvas.Children.Add(curve);
                 ArrowCanvas.Children.Add(arrow);
                 conn.PropertyChanged += (_, _) =>
                 {
-                    UpdateBezierCurve(curve, conn);
+                    UpdateLine(curve, conn);
                     UpdateArrowHead(arrow, conn);
                 };
-                UpdateBezierCurve(curve, conn);
+                UpdateLine(curve, conn);
                 UpdateArrowHead(arrow, conn);
             }
         }
+
+        // 新加载完后同步一次 label 可见性
+        ApplyTransform();
     }
 
-    /// <summary>根据两端坐标重建三次贝塞尔曲线的 Path 数据。</summary>
-    private static void UpdateBezierCurve(Avalonia.Controls.Shapes.Path path, ConnectionViewModel conn)
+    /// <summary>根据两端坐标重建直线的 Path 数据（两端止于方块边框，避免穿透半透明方块）。</summary>
+    private static void UpdateLine(Avalonia.Controls.Shapes.Path path, ConnectionViewModel conn)
     {
-        var p0 = new Point(conn.X1, conn.Y1);
-        var p3 = new Point(conn.X2, conn.Y2);
-        // 控制点沿「两端连线方向」偏移：曲线从中心向目标方向平滑出/入
-        // 距离 = 两中心距离的一半（最少 40，避免短连线变成直线）
-        var dist = Math.Sqrt((p3.X - p0.X) * (p3.X - p0.X) + (p3.Y - p0.Y) * (p3.Y - p0.Y));
-        var handle = Math.Max(40, dist / 2);
-        var dirX = dist > 1e-6 ? (p3.X - p0.X) / dist : 1.0;
-        var dirY = dist > 1e-6 ? (p3.Y - p0.Y) / dist : 0.0;
-        var p1 = new Point(p0.X + dirX * handle, p0.Y + dirY * handle);
-        var p2 = new Point(p3.X - dirX * handle, p3.Y - dirY * handle);
+        var fromCenter = new Point(conn.X1, conn.Y1);
+        var toCenter = new Point(conn.X2, conn.Y2);
+        var p0 = EdgePoint(fromCenter, toCenter);
+        var p3 = EdgePoint(toCenter, fromCenter);
 
         var figure = new PathFigure { StartPoint = p0, IsClosed = false };
-        figure.Segments!.Add(new BezierSegment { Point1 = p1, Point2 = p2, Point3 = p3 });
+        figure.Segments!.Add(new LineSegment { Point = p3 });
         var geometry = new PathGeometry();
         geometry.Figures!.Add(figure);
         path.Data = geometry;
     }
 
     /// <summary>
-    /// 在贝塞尔曲线上放置一个三角形箭头，箭头尖端贴住目标方块边框。
-    /// 曲线两端仍是方块中心，箭头独立渲染，沿末端切线方向停在 Target 边缘。
+    /// 从中心向某方向出发的射线与边长 80 的正方形边框的交点。
+    /// 用于把连线端点限制在方块边框上，避免穿透半透明方块。
+    /// </summary>
+    private static Point EdgePoint(Point center, Point outward)
+    {
+        var half = ModBoxViewModel.BoxSize / 2.0;
+        var dx = outward.X - center.X;
+        var dy = outward.Y - center.Y;
+        var absX = Math.Abs(dx);
+        var absY = Math.Abs(dy);
+        var denom = Math.Max(absX, absY);
+        if (denom < 1e-6) return new Point(center.X + half, center.Y);
+        var t = half / denom;
+        return new Point(center.X + dx * t, center.Y + dy * t);
+    }
+
+    /// <summary>
+    /// 在连线上放置一个三角形箭头，箭头尖端贴住目标方块边框。
+    /// 箭头方向沿 Source→Target 连线。
     /// </summary>
     private static void UpdateArrowHead(Avalonia.Controls.Shapes.Polygon polygon, ConnectionViewModel conn)
     {
         var p0 = new Point(conn.X1, conn.Y1);
         var p3 = new Point(conn.X2, conn.Y2);
-        var dist = Math.Sqrt((p3.X - p0.X) * (p3.X - p0.X) + (p3.Y - p0.Y) * (p3.Y - p0.Y));
-        var handle = Math.Max(40, dist / 2);
-        var dirX = dist > 1e-6 ? (p3.X - p0.X) / dist : 1.0;
-        var dirY = dist > 1e-6 ? (p3.Y - p0.Y) / dist : 0.0;
 
-        // 末端切线方向 = Source→Target 方向（与曲线控制点方向一致）
-        var tangent = new Point(dirX, dirY);
+        // 方向 = Source→Target 单位向量
+        var dist = Math.Sqrt((p3.X - p0.X) * (p3.X - p0.X) + (p3.Y - p0.Y) * (p3.Y - p0.Y));
+        var tangent = dist > 1e-6
+            ? new Point((p3.X - p0.X) / dist, (p3.Y - p0.Y) / dist)
+            : new Point(1, 0);
         var normal = new Point(-tangent.Y, tangent.X);
 
-        // 箭头尖端：沿「远离 Source」方向的射线与正方形边框的交点
+        // 箭头尖端 = Target 边框上的交点（与曲线终点一致）
         const double arrowLen = 10;
         const double arrowHalfWidth = 5;
-        const double half = ModBoxViewModel.BoxSize / 2.0;
-        // 沿 tangent 反方向（远离 Source）的最大允许距离 = half / max(|dx|, |dy|)
-        var absX = Math.Abs(tangent.X);
-        var absY = Math.Abs(tangent.Y);
-        var denom = Math.Max(absX, absY);
-        var edgeOffset = denom > 1e-6 ? half / denom : half;
-        var tip = new Point(p3.X - tangent.X * edgeOffset, p3.Y - tangent.Y * edgeOffset);
+        var tip = EdgePoint(p3, p0);
         var baseMid = new Point(tip.X - tangent.X * arrowLen, tip.Y - tangent.Y * arrowLen);
         var aLeft = new Point(baseMid.X + normal.X * arrowHalfWidth, baseMid.Y + normal.Y * arrowHalfWidth);
         var aRight = new Point(baseMid.X - normal.X * arrowHalfWidth, baseMid.Y - normal.Y * arrowHalfWidth);
@@ -430,7 +569,7 @@ public partial class MainWindow : Window
         if (!string.IsNullOrEmpty(box.Data.ModIconUrl))
         {
             var img = new Image { Stretch = Stretch.UniformToFill, Width = s, Height = s };
-            _ = LoadImageAsync(img, box.Data.ModIconUrl);
+            _ = LoadImageAsync(img, box.Data.ModIconUrl, box.Data.Id);
             contentGrid.Children.Add(img);
         }
         bg.Child = contentGrid;
@@ -452,6 +591,9 @@ public partial class MainWindow : Window
         Canvas.SetTop(lbl, labelY);
 
         var c = new Canvas();
+        // 缺失前置（被本地图中的 mod 依赖、但本地 jar 缺失）：半透明显示
+        if (box.Data.IsMissingDep)
+            c.Opacity = 0.5;
 
         // 拖拽
         bg.PointerPressed += (_, e) =>
@@ -509,6 +651,7 @@ public partial class MainWindow : Window
 
         c.Children.Add(bg);
         c.Children.Add(lbl);
+        _labels[box] = lbl;
         return c;
     }
 
@@ -519,16 +662,50 @@ public partial class MainWindow : Window
 
     private void UpdateConnections() { foreach (var c in _vm.Connections) c.UpdatePositions(); }
 
-    private static async Task LoadImageAsync(Image img, string url)
+    private static async Task LoadImageAsync(Image img, string url, string? projectId)
     {
         try
         {
+            var localPath = projectId != null
+                ? Path.Combine(AppContext.BaseDirectory, "Data", "icons", $"{SanitizeFileName(projectId)}.webp")
+                : null;
+
+            // 命中本地缓存
+            if (localPath != null && File.Exists(localPath))
+            {
+                await using var cached = File.OpenRead(localPath);
+                img.Source = new Avalonia.Media.Imaging.Bitmap(cached);
+                return;
+            }
+
+            // 下载并写入缓存
             using var h = new System.Net.Http.HttpClient();
-            var b = await h.GetByteArrayAsync(url);
-            using var m = new System.IO.MemoryStream(b);
+            var bytes = await h.GetByteArrayAsync(url);
+
+            if (localPath != null)
+            {
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+                    await File.WriteAllBytesAsync(localPath, bytes);
+                }
+                catch { /* 缓存写入失败不影响主流程 */ }
+            }
+
+            using var m = new System.IO.MemoryStream(bytes);
             img.Source = new Avalonia.Media.Imaging.Bitmap(m);
         }
         catch { }
+    }
+
+    /// <summary>去除文件名中非法字符。</summary>
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var arr = name.ToCharArray();
+        for (int i = 0; i < arr.Length; i++)
+            if (Array.IndexOf(invalid, arr[i]) >= 0) arr[i] = '_';
+        return new string(arr);
     }
 
     /// <summary>取方块内显示的文字：中文名前两字 → 英文名前两字母</summary>
