@@ -23,6 +23,16 @@ public partial class EditorViewModel : ObservableObject
     [ObservableProperty] private int _cacheHits;
     [ObservableProperty] private int _networkQueries;
 
+    /// <summary>右上角选项框：MC 版本 / 加载器 / 加载器版本（仅记录选择，暂不联动依赖图）</summary>
+    public ObservableCollection<string> McVersionOptions { get; } = [];
+    public ObservableCollection<string> LoaderOptions { get; } = [];
+    public ObservableCollection<string> LoaderVersionOptions { get; } = [];
+    [ObservableProperty] private string? _selectedMcVersion;
+    [ObservableProperty] private string? _selectedLoader;
+    [ObservableProperty] private string? _selectedLoaderVersion;
+    /// <summary>第三框是否可用（需要已选中具体的 MC 版本与加载器）。</summary>
+    [ObservableProperty] private bool _isLoaderVersionEnabled;
+
     /// <summary>所有 Mod 方块</summary>
     public ObservableCollection<ModBoxViewModel> ModBoxes { get; } = [];
 

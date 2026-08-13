@@ -30,6 +30,9 @@ public partial class MainWindow : Window
 
     private readonly EditorViewModel _vm;
     private readonly WikiDatabase _wiki = new();
+    private readonly LoaderVersionClient _loaderVersionClient = new();
+    /// <summary>加载器版本拉取请求序号：用于丢弃过期的异步结果。</summary>
+    private int _loaderVersionFetchId;
     private ModBoxViewModel? _dragging;
     private Point _dragStartPos;
     private double _dragStartX, _dragStartY;
@@ -55,6 +58,9 @@ public partial class MainWindow : Window
 
         var wikiPath = FindWikiEntries();
         if (wikiPath != null) _wiki.Load(wikiPath);
+
+        // 启动即填充版本选择框（PCL 式：MC 版本清单联网获取，加载器用固定列表）
+        _ = InitializeVersionSelectorsAsync();
 
         // 网格层设为超大尺寸
         SmallGridLayer.Width = SmallGridLayer.Height = 100000;
@@ -119,6 +125,17 @@ public partial class MainWindow : Window
     private Point ScreenToWorld(Point screenPoint)
         => new((screenPoint.X - _tx) / _scale, (screenPoint.Y - _ty) / _scale);
 
+    /// <summary>滚轮事件来源是否在版本选择面板或下拉弹出层内。</summary>
+    private bool IsPointerOverVersionSelectors(object? source)
+    {
+        for (var visual = source as Visual; visual != null; visual = visual.Parent as Visual)
+        {
+            if (ReferenceEquals(visual, VersionSelectorPanel)) return true;
+            if (visual is Avalonia.Controls.Primitives.Popup or Avalonia.Controls.Primitives.PopupRoot) return true;
+        }
+        return false;
+    }
+
     private void ApplyTransform()
     {
         _scaleXform.ScaleX = _scaleXform.ScaleY = _scale;
@@ -135,6 +152,11 @@ public partial class MainWindow : Window
 
     private void OnPointerWheel(object? s, PointerWheelEventArgs e)
     {
+        // 版本选择面板内滚动、或任一下拉框展开时：滚轮用于下拉列表，不缩放画布
+        if (IsPointerOverVersionSelectors(e.Source) ||
+            McVersionCombo.IsDropDownOpen || LoaderCombo.IsDropDownOpen || LoaderVersionCombo.IsDropDownOpen)
+            return;
+
         // 使用 OnPointerMoved 追踪的屏幕坐标和世界坐标，避免滚轮事件 GetPosition 不可靠
         var screenP = _lastScreenPos;
         var worldP = _lastWorldPos;
@@ -236,6 +258,7 @@ public partial class MainWindow : Window
     {
         ClearCanvas();
         ResetStats();
+        ResetVersionSelectors();
         _vm.StatusText = "已清空";
     }
 
@@ -268,6 +291,122 @@ public partial class MainWindow : Window
         _vm.NetworkQueries = 0;
     }
 
+    // ═══ 右上角版本选择（仅记录，暂不联动依赖图） ═══
+
+    /// <summary>PCL 加载器固定选项（启动即有数据）。</summary>
+    private static readonly string[] DefaultLoaders = ["Forge", "NeoForge", "Fabric", "Quilt", "LiteLoader", "Rift"];
+
+    /// <summary>启动时填充：加载器用固定列表，MC 版本联网拉 PCL 同款清单，默认选最新正式版 + Forge。</summary>
+    private async Task InitializeVersionSelectorsAsync()
+    {
+        foreach (var l in DefaultLoaders)
+            if (!_vm.LoaderOptions.Contains(l)) _vm.LoaderOptions.Add(l);
+        try
+        {
+            var versions = await _loaderVersionClient.GetMcVersionsAsync();
+            foreach (var v in versions)
+                if (!_vm.McVersionOptions.Contains(v)) _vm.McVersionOptions.Add(v);
+            if (_vm.SelectedMcVersion == null && versions.Count > 0)
+                _vm.SelectedMcVersion = versions[0];
+            if (_vm.SelectedLoader == null)
+                _vm.SelectedLoader = "Forge";
+        }
+        catch
+        {
+            // 启动拉取失败：等待分析结果填充（PopulateVersionOptions 兜底）
+        }
+    }
+
+    /// <summary>分析完成后并入结果中的 MC 版本 / 加载器（与启动数据合并去重，不覆盖已有选择）。</summary>
+    private void PopulateVersionOptions(List<ModOutputModel> results)
+    {
+        // MC 版本：去重，过滤掉 Client / Server 等非版本字符串，降序
+        var mcVersions = results.SelectMany(m => m.CompatibleMcVersions)
+            .Where(IsMcVersionString)
+            .Distinct()
+            .OrderByDescending(VersionKey)
+            .ToList();
+        foreach (var v in mcVersions)
+            if (!_vm.McVersionOptions.Contains(v)) _vm.McVersionOptions.Add(v);
+
+        // 加载器：并入分析结果中出现过的加载器
+        foreach (var l in results.SelectMany(m => m.CompatibleLoaders).Distinct())
+            if (!_vm.LoaderOptions.Contains(l)) _vm.LoaderOptions.Add(l);
+
+        // 兜底默认选择（启动联网失败时）
+        if (_vm.SelectedMcVersion == null)
+            _vm.SelectedMcVersion = mcVersions.FirstOrDefault();
+        if (_vm.SelectedLoader == null)
+            _vm.SelectedLoader = "Forge";
+    }
+
+    /// <summary>是否为合法 MC 版本字符串（1.21.1 / 1.20.1-pre1 / 21w15a）。</summary>
+    private static bool IsMcVersionString(string s)
+        => System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d+\.\d+(\.\d+)*([-+].*)?$") ||
+           System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d{2}w\d{2}[a-z]$");
+
+    /// <summary>提取版本号前三个数字段作为排序键。</summary>
+    private static long VersionKey(string v)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(v, @"^(\d+)(?:\.(\d+))?(?:\.(\d+))?");
+        if (!m.Success) return 0;
+        return long.Parse(m.Groups[1].Value) * 1000000 +
+               (m.Groups[2].Success ? long.Parse(m.Groups[2].Value) * 1000 : 0) +
+               (m.Groups[3].Success ? long.Parse(m.Groups[3].Value) : 0);
+    }
+
+    private void McVersion_SelectionChanged(object? sender, SelectionChangedEventArgs e)
+        => _ = RefreshLoaderVersionsAsync();
+
+    private void Loader_SelectionChanged(object? sender, SelectionChangedEventArgs e)
+        => _ = RefreshLoaderVersionsAsync();
+
+    /// <summary>按所选 MC 版本 + 加载器拉取加载器版本列表（PCL 数据源），仅填充第三框。</summary>
+    private async Task RefreshLoaderVersionsAsync()
+    {
+        var mc = _vm.SelectedMcVersion;
+        var loader = _vm.SelectedLoader;
+        if (string.IsNullOrEmpty(mc) || string.IsNullOrEmpty(loader))
+        {
+            _loaderVersionFetchId++;
+            _vm.LoaderVersionOptions.Clear();
+            _vm.SelectedLoaderVersion = null;
+            _vm.IsLoaderVersionEnabled = false;
+            return;
+        }
+        _vm.IsLoaderVersionEnabled = false;
+        var id = ++_loaderVersionFetchId;
+        try
+        {
+            var versions = await _loaderVersionClient.GetVersionsAsync(loader, mc);
+            if (id != _loaderVersionFetchId) return; // 已有更新的请求，丢弃旧结果
+            _vm.LoaderVersionOptions.Clear();
+            foreach (var v in versions) _vm.LoaderVersionOptions.Add(v);
+            _vm.SelectedLoaderVersion = versions.FirstOrDefault();
+            _vm.IsLoaderVersionEnabled = versions.Count > 0;
+        }
+        catch (Exception ex)
+        {
+            if (id != _loaderVersionFetchId) return;
+            _vm.LoaderVersionOptions.Clear();
+            _vm.SelectedLoaderVersion = null;
+            _vm.IsLoaderVersionEnabled = false;
+            _vm.StatusText = $"加载器版本获取失败: {ex.Message}";
+        }
+    }
+
+    private void ResetVersionSelectors()
+    {
+        _loaderVersionFetchId++;
+        _vm.McVersionOptions.Clear();
+        _vm.LoaderOptions.Clear();
+        _vm.LoaderVersionOptions.Clear();
+        _vm.SelectedMcVersion = null;
+        _vm.SelectedLoader = null;
+        _vm.SelectedLoaderVersion = null;
+        _vm.IsLoaderVersionEnabled = false;
+    }
+
     private async Task LoadMockAsync()
     {
         _vm.StatusText = "加载测试数据...";
@@ -278,6 +417,7 @@ public partial class MainWindow : Window
             // 异步一下，避免阻塞 UI 线程
             var results = await Task.Run(() => BuildMockData());
             RenderMods(results);
+            PopulateVersionOptions(results);
             _vm.StatusText = $"测试数据：{results.Count} 个 Mod";
 
             // 统计（mock 无网络和缓存）
@@ -385,6 +525,7 @@ public partial class MainWindow : Window
             });
 
             RenderMods(results);
+            PopulateVersionOptions(results);
             _vm.StatusText = $"已加载 {results.Count} 个 Mod";
 
             // 更新统计面板
