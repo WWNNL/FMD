@@ -89,26 +89,12 @@ public class JarMetadataReader
         if (root.TryGetProperty("version", out var verProp)) meta.ModVersion = verProp.GetString();
         if (root.TryGetProperty("icon", out var iconProp)) meta.IconPath = iconProp.GetString();
 
-        if (root.TryGetProperty("depends", out var dependsProp) && dependsProp.ValueKind == JsonValueKind.Object)
+        // 依赖仅取自平台 API（对齐 PCL 方案），这里只读 Minecraft 版本要求
+        if (root.TryGetProperty("depends", out var dependsProp) && dependsProp.ValueKind == JsonValueKind.Object &&
+            dependsProp.TryGetProperty("minecraft", out var mcProp))
         {
-            foreach (var dep in dependsProp.EnumerateObject())
-            {
-                if (dep.Name == "minecraft")
-                {
-                    meta.McVersionRange = dep.Value.GetString();
-                    meta.McVersions = ExtractMcVersionsFromRange(meta.McVersionRange);
-                    continue;
-                }
-                if (dep.Name is "fabricloader" or "fabric-api-base" or "java") continue;
-
-                string? depVer = dep.Value.ValueKind switch
-                {
-                    JsonValueKind.String => dep.Value.GetString(),
-                    JsonValueKind.Array => string.Join(" || ", dep.Value.EnumerateArray().Select(v => v.GetString())),
-                    _ => null
-                };
-                meta.Dependencies.Add(new JarDependency { ModId = dep.Name, VersionRange = depVer });
-            }
+            meta.McVersionRange = mcProp.GetString();
+            meta.McVersions = ExtractMcVersionsFromRange(meta.McVersionRange);
         }
 
         return meta;
@@ -136,8 +122,8 @@ public class JarMetadataReader
         var lvMatch = Regex.Match(content, @"^\s*loaderVersion\s*=\s*""\[?([^,""]+)", RegexOptions.Multiline);
         if (lvMatch.Success) meta.LoaderVersionRange = lvMatch.Groups[1].Value;
 
-        // [[mods]] block（块以下一个 [[ 结束，避免吞掉后续 dependencies.xxx）
-        var modsMatch = Regex.Match(content, @"\[\[mods\]\]\s*\n(.*?)(?=\[\[|\z)", RegexOptions.Singleline);
+        // [[mods]] block（块以下一个 [[ 结束；[^\n]* 允许 `]] #注释` 行尾）
+        var modsMatch = Regex.Match(content, @"\[\[mods\]\][^\n]*\n(.*?)(?=\[\[|\z)", RegexOptions.Singleline);
         if (modsMatch.Success)
         {
             var block = modsMatch.Groups[1].Value;
@@ -149,30 +135,19 @@ public class JarMetadataReader
             meta.IconPath = ExtractTomlValue(block, "logoFile");
         }
 
-        // [[dependencies.xxx]] → mc version + deps
-        // 块以下一个 [[ 或文件结尾结束（非贪婪）
-        foreach (Match dm in Regex.Matches(content, @"\[\[dependencies\.([^\]]+)\]\]\s*\n(.*?)(?=\[\[|\z)", RegexOptions.Singleline))
+        // [[dependencies.xxx]] → 仅读 Minecraft 版本要求（依赖本身取自平台 API，对齐 PCL 方案）
+        // 块以下一个 [[ 或文件结尾结束（非贪婪）；[^\n]* 允许 `]] #注释` 行尾
+        foreach (Match dm in Regex.Matches(content, @"\[\[dependencies\.([^\]]+)\]\][^\n]*\n(.*?)(?=\[\[|\z)", RegexOptions.Singleline))
         {
-            var depName = dm.Groups[1].Value;
+            var depName = dm.Groups[1].Value.Trim('"'); // 去掉引号：[[dependencies."modid"]] → modid
             var block = dm.Groups[2].Value;
             var depModId = ExtractTomlValue(block, "modId");
-            var depType = ExtractTomlValue(block, "type") ?? "required";
 
             if (depName == meta.ModId && depModId == "minecraft")
             {
                 meta.McVersionRange = ExtractTomlValue(block, "versionRange");
                 meta.McVersions = ExtractMcVersionsFromTomlRange(meta.McVersionRange);
-                continue;
             }
-            if (depModId is "minecraft" or "forge" or "neoforge" or "javafml") continue;
-
-            if (depName == meta.ModId && !string.IsNullOrEmpty(depModId))
-                meta.Dependencies.Add(new JarDependency
-                {
-                    ModId = depModId!,
-                    VersionRange = ExtractTomlValue(block, "versionRange"),
-                    DependencyType = depType
-                });
         }
 
         return string.IsNullOrEmpty(meta.ModId) ? null : meta;
@@ -250,13 +225,4 @@ public class JarMetadata
     public string? LoaderVersionRange { get; set; }
     public string? McVersionRange { get; set; }
     public List<string> McVersions { get; set; } = [];
-    public List<JarDependency> Dependencies { get; set; } = [];
-}
-
-public class JarDependency
-{
-    public string ModId { get; set; } = "";
-    public string? VersionRange { get; set; }
-    /// <summary>"required" / "optional" / "incompatible" / "embedded"。缺省按 required 处理（容错旧版 jar）。</summary>
-    public string DependencyType { get; set; } = "required";
 }

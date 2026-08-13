@@ -18,6 +18,8 @@ public partial class EditorViewModel : ObservableObject
     [ObservableProperty] private int _identifiedMods;
     [ObservableProperty] private int _unidentifiedMods;
     [ObservableProperty] private int _missingDeps;
+    [ObservableProperty] private int _modrinthHits;
+    [ObservableProperty] private int _cfHits;
     [ObservableProperty] private int _cacheHits;
     [ObservableProperty] private int _networkQueries;
 

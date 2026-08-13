@@ -46,7 +46,23 @@ class Program
         var cache = new CacheStore();
         cache.Load();
         var client = new ModrinthClient(verbose: true, cache: cache);
-        var analyzer = new ModAnalyzer(client, wikiDb);
+
+        // 读取设置：CF KEY（可选）
+        var settings = new SettingsStore();
+        settings.Load();
+        CurseForgeClient? cfClient = null;
+        if (!string.IsNullOrWhiteSpace(settings.CurseForgeApiKey))
+        {
+            cfClient = new CurseForgeClient();
+            cfClient.SetApiKey(settings.CurseForgeApiKey);
+            Console.WriteLine("[Info] CurseForge enabled");
+        }
+        else
+        {
+            Console.WriteLine("[Info] CurseForge disabled (no API key in settings)");
+        }
+
+        var analyzer = new ModAnalyzer(client, wikiDb, cfClient, cache);
 
         // 执行分析
         Console.WriteLine($"[Info] Analyzing mods in: {folderPath}");

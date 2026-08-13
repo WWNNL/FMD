@@ -20,6 +20,12 @@ public class AnalyzeStats
     /// <summary>缺失前置数（IsMissingDep == true 的虚拟节点）</summary>
     public int MissingDependencies { get; set; }
 
+    /// <summary>Modrinth SHA1 反查命中数（本地 jar 在 Modrinth 上找到对应版本的个数）</summary>
+    public int ModrinthHits { get; set; }
+
+    /// <summary>CurseForge 指纹命中数（本地 jar 匹配到 CF 文件的个数，含缓存命中）</summary>
+    public int CfHits { get; set; }
+
     /// <summary>本次分析中 Modrinth 查询的缓存命中数（指纹 + 项目合计）</summary>
     public int CacheHits { get; set; }
 

@@ -239,6 +239,12 @@ public partial class MainWindow : Window
         _vm.StatusText = "已清空";
     }
 
+    private async void Settings_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        var win = new SettingsWindow();
+        await win.ShowDialog(this);
+    }
+
     private void ClearCanvas()
     {
         ModCanvas.Children.Clear();
@@ -256,6 +262,8 @@ public partial class MainWindow : Window
         _vm.IdentifiedMods = 0;
         _vm.UnidentifiedMods = 0;
         _vm.MissingDeps = 0;
+        _vm.ModrinthHits = 0;
+        _vm.CfHits = 0;
         _vm.CacheHits = 0;
         _vm.NetworkQueries = 0;
     }
@@ -278,6 +286,8 @@ public partial class MainWindow : Window
             _vm.IdentifiedMods = results.Count(m => !string.IsNullOrEmpty(m.Id) && !m.IsMissingDep);
             _vm.UnidentifiedMods = results.Count(m => string.IsNullOrEmpty(m.Id) && !m.IsMissingDep);
             _vm.MissingDeps = results.Count(m => m.IsMissingDep);
+            _vm.ModrinthHits = 0;
+            _vm.CfHits = 0;
             _vm.CacheHits = 0;
             _vm.NetworkQueries = 0;
         }
@@ -353,7 +363,18 @@ public partial class MainWindow : Window
                 var cache = new CacheStore();
                 cache.Load();
                 var client = new ModrinthClient(verbose: false, cache: cache);
-                var analyzer = new ModAnalyzer(client, _wiki);
+
+                // CF 可选支持：读 settings 决定是否启用
+                var settings = new SettingsStore();
+                settings.Load();
+                CurseForgeClient? cfClient = null;
+                if (!string.IsNullOrWhiteSpace(settings.CurseForgeApiKey))
+                {
+                    cfClient = new CurseForgeClient();
+                    cfClient.SetApiKey(settings.CurseForgeApiKey);
+                }
+
+                var analyzer = new ModAnalyzer(client, _wiki, cfClient, cache);
                 var result = await analyzer.AnalyzeAsync(folderPath, (done, total, msg) =>
                 {
                     Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
@@ -372,6 +393,8 @@ public partial class MainWindow : Window
             _vm.IdentifiedMods = stats.IdentifiedMods;
             _vm.UnidentifiedMods = stats.UnidentifiedMods;
             _vm.MissingDeps = stats.MissingDependencies;
+            _vm.ModrinthHits = stats.ModrinthHits;
+            _vm.CfHits = stats.CfHits;
             _vm.CacheHits = stats.CacheHits;
             _vm.NetworkQueries = stats.NetworkQueries;
 

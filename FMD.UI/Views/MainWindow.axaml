@@ -56,13 +56,22 @@
                         <TextBlock Text="测试用例"/>
                     </StackPanel>
                 </Button>
-                <Button Click="Clear_Click"
+<Button Click="Clear_Click"
                         Background="#8C2A2A" Foreground="#E0E8F0"
                         FontSize="13" Padding="12,4"
                         FontFamily="{StaticResource Phosphor}">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <TextBlock Text="&#xE038;" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         <TextBlock Text="清空"/>
+                    </StackPanel>
+                </Button>
+                <Button Click="Settings_Click"
+                        Background="#2A5A8C" Foreground="#E0E8F0"
+                        FontSize="13" Padding="12,4"
+                        FontFamily="{StaticResource Phosphor}">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <TextBlock Text="&#xE272;" FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <TextBlock Text="设置"/>
                     </StackPanel>
                 </Button>
                 <TextBlock Text="{Binding StatusText}" Foreground="#8AB4F8"
@@ -89,6 +98,12 @@
                     <Run Text="{Binding IdentifiedMods}" FontWeight="Bold" Foreground="#6EE7A0"/>
                     <Run Text="  未识别:"/>
                     <Run Text="{Binding UnidentifiedMods}" FontWeight="Bold" Foreground="#E78A6E"/>
+                </TextBlock>
+                <TextBlock Foreground="#8AB4F8" FontSize="12">
+                    <Run Text="Modrinth 命中:"/>
+                    <Run Text="{Binding ModrinthHits}" FontWeight="Bold" Foreground="#6EE7A0"/>
+                    <Run Text="  CF 命中:"/>
+                    <Run Text="{Binding CfHits}" FontWeight="Bold" Foreground="#6EE7A0"/>
                 </TextBlock>
                 <TextBlock Foreground="#8AB4F8" FontSize="12">
                     <Run Text="缺失依赖:"/>
