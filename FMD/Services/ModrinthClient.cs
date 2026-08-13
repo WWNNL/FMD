@@ -225,6 +225,32 @@ public class ModrinthClient
         }
     }
 
+    /// <summary>
+    /// 获取项目在指定 MC 版本 + 加载器下的版本列表（按发布时间降序）。
+    /// 用于展开缺失前置的"依赖的依赖"。
+    /// </summary>
+    public async Task<List<ModrinthVersion>> GetVersionsByProjectAsync(string projectId, string mcVersion, string loader)
+    {
+        var url = $"{BaseUrl}/project/{Uri.EscapeDataString(projectId)}/version" +
+                  $"?game_versions=[\"{Uri.EscapeDataString(mcVersion)}\"]" +
+                  $"&loaders=[\"{Uri.EscapeDataString(loader.ToLowerInvariant())}\"]";
+        try
+        {
+            NetworkQueries++;
+            var response = await _http.GetAsync(url);
+            if (!response.IsSuccessStatusCode) return [];
+            var versions = await response.Content.ReadFromJsonAsync<List<ModrinthVersion>>();
+            return (versions ?? [])
+                .OrderByDescending(v => v.DatePublished)
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"  [API] Project versions '{projectId}' error: {ex.Message}");
+            return [];
+        }
+    }
+
     /// <summary>并发按 slug 查项目，最大并发数由 MaxParallelism 控制（默认 8）。</summary>
     public async Task<List<ModrinthProject?>> TryGetProjectsBySlugBatchAsync(IEnumerable<string> slugs, int maxParallel = 8)
     {

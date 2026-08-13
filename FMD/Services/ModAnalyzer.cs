@@ -359,6 +359,8 @@ public class ModAnalyzer
             if (foundProject != null)
             {
                 result.Id = foundProject.Id;
+                // 依赖未知（无 SHA1 命中、无版本数据），标记以便展开传递依赖时补查
+                result.IsSlugFallback = true;
                 result.ModName = foundProject.Title;
                 result.ModIconUrl = foundProject.IconUrl;
                 result.ModChineseName = _wiki.Lookup(foundProject.Slug)
@@ -468,27 +470,7 @@ public class ModAnalyzer
             {
                 if (results.Any(r => string.Equals(r.Id, missingId, StringComparison.OrdinalIgnoreCase)))
                     continue;
-                var proj = allDepProjects.GetValueOrDefault(missingId);
-                var missing = new ModOutputModel
-                {
-                    Id = missingId,
-                    FileName = proj?.Slug != null ? $"<missing: {proj.Slug}>" : $"<missing: {missingId}>",
-                    // 名字优先级：Modrinth 项目 Title → 依赖里记录的 name（CF 依赖）→ ID 本身
-                    ModName = proj?.Title
-                        ?? results.SelectMany(r => r.Dependencies)
-                            .FirstOrDefault(d => string.Equals(d.Id, missingId, StringComparison.OrdinalIgnoreCase))?.Name
-                        ?? missingId,
-                    ModIconUrl = proj?.IconUrl,
-                    ModChineseName = proj != null ? _wiki.Lookup(proj.Slug) : null,
-                    IsMissingDep = true,
-                };
-                if (proj != null)
-                {
-                    missing.CompatibleLoaders = proj.Loaders
-                        .Select(l => LoaderMap.TryGetValue(l, out var m) ? m : l).ToList();
-                    missing.CompatibleMcVersions = proj.GameVersions;
-                }
-                results.Add(missing);
+                results.Add(CreateMissingNode(missingId, allDepProjects.GetValueOrDefault(missingId), results));
                 presentProjectIds.Add(missingId);
             }
         }
@@ -513,6 +495,159 @@ public class ModAnalyzer
     }
 
     /// <summary>
+    /// 展开「依赖的依赖」：为缺失前置节点（及 slug 兜底识别、依赖未知的本地节点）
+    /// 按指定 MC 版本 + 加载器选取代表版本，拉取其 required 依赖，逐层补齐（BFS + 防环）。
+    /// 调用后 LastStats 的节点计数已同步刷新。
+    /// </summary>
+    public async Task ExpandMissingDependenciesAsync(List<ModOutputModel> results, string mcVersion, string loader,
+        Action<int, int, string>? onProgress = null)
+    {
+        const int maxDepth = 5;
+
+        void Report(int done, int total, string msg)
+        {
+            Console.WriteLine($"  [展开 {done}/{total}] {msg}");
+            onProgress?.Invoke(done, total, msg);
+        }
+
+        // 队列起点：缺失前置节点 + slug 兜底识别的本地节点（依赖未知）
+        var queue = new Queue<(ModOutputModel Node, int Depth)>();
+        foreach (var r in results)
+            if (r.IsMissingDep || r.IsSlugFallback)
+                queue.Enqueue((r, 0));
+        if (queue.Count == 0) return;
+
+        var knownIds = new HashSet<string>(
+            results.Where(r => !string.IsNullOrEmpty(r.Id)).Select(r => r.Id!),
+            StringComparer.OrdinalIgnoreCase);
+        var processed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var projectCache = new Dictionary<string, ModrinthProject>(StringComparer.OrdinalIgnoreCase);
+        int done = 0, total = queue.Count;
+
+        while (queue.Count > 0)
+        {
+            var (node, depth) = queue.Dequeue();
+            done++;
+            Report(done, total, $"{node.ModName ?? node.Id}");
+
+            var id = node.Id;
+            if (string.IsNullOrEmpty(id) || id.StartsWith("cf:", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!processed.Add(id)) continue;
+            if (depth >= maxDepth) continue;
+
+            // 代表版本：优先按节点版本号精确匹配（slug 兜底节点有 ModVersion），否则取最新
+            var versions = await _client.GetVersionsByProjectAsync(id, mcVersion, loader);
+            var version = PickRepresentativeVersion(versions, node.ModVersion);
+            if (version == null) continue;
+
+            // required 依赖（与主流程相同的 PCL 排除规则）
+            var depIds = version.Dependencies
+                .Where(d => d.DependencyType == "required" && !string.IsNullOrEmpty(d.ProjectId) && !IsExcludedDep(d.ProjectId!))
+                .Select(d => d.ProjectId!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (depIds.Count == 0) continue;
+
+            // 批量解析新增依赖的项目信息（名字/图标/中文名）
+            var needLookup = depIds.Where(d => !projectCache.ContainsKey(d) && !knownIds.Contains(d)).ToList();
+            if (needLookup.Count > 0)
+            {
+                var fetched = await _client.GetProjectsBatchAsync(needLookup);
+                foreach (var kv in fetched) projectCache[kv.Key] = kv.Value;
+            }
+
+            foreach (var depId in depIds)
+            {
+                if (depId.Equals(id, StringComparison.OrdinalIgnoreCase)) continue; // 自依赖防环
+                if (node.Dependencies.Any(d => string.Equals(d.Id, depId, StringComparison.OrdinalIgnoreCase))) continue;
+
+                if (knownIds.Contains(depId))
+                {
+                    // 目标节点已存在：直接加边
+                    var targetName = results.FirstOrDefault(r => string.Equals(r.Id, depId, StringComparison.OrdinalIgnoreCase))?.ModName;
+                    node.Dependencies.Add(new DependencyInfo { Id = depId, Name = targetName, VersionRange = null });
+                }
+                else
+                {
+                    // 新建缺失节点并入队
+                    var proj = projectCache.GetValueOrDefault(depId);
+                    var missing = CreateMissingNode(depId, proj, results);
+                    node.Dependencies.Add(new DependencyInfo { Id = depId, Name = missing.ModName, VersionRange = null });
+                    results.Add(missing);
+                    knownIds.Add(depId);
+                    queue.Enqueue((missing, depth + 1));
+                    total = Math.Max(total, done + queue.Count);
+                }
+            }
+        }
+
+        // 依赖去重（展开产生的重复边合并）
+        foreach (var result in results)
+        {
+            var dedup = new Dictionary<string, DependencyInfo>(StringComparer.OrdinalIgnoreCase);
+            foreach (var dep in result.Dependencies)
+            {
+                if (string.IsNullOrEmpty(dep.Id)) continue;
+                if (dedup.TryGetValue(dep.Id, out var existing))
+                {
+                    var mergedName = !string.IsNullOrEmpty(dep.Name) && dep.Name != dep.Id ? dep.Name : existing.Name;
+                    dedup[dep.Id] = new DependencyInfo
+                    {
+                        Id = existing.Id,
+                        Name = mergedName,
+                        VersionRange = MergeVersionRanges(existing.VersionRange, dep.VersionRange)
+                    };
+                }
+                else
+                {
+                    dedup[dep.Id] = dep;
+                }
+            }
+            result.Dependencies = dedup.Values.ToList();
+        }
+
+        // 刷新节点计数（ModrinthHits / CfHits 等会话统计不变）
+        LastStats.TotalMods = results.Count;
+        LastStats.LocalMods = results.Count(m => !m.IsMissingDep);
+        LastStats.IdentifiedMods = results.Count(m => !string.IsNullOrEmpty(m.Id) && !m.IsMissingDep);
+        LastStats.UnidentifiedMods = results.Count(m => string.IsNullOrEmpty(m.Id) && !m.IsMissingDep);
+        LastStats.MissingDependencies = results.Count(m => m.IsMissingDep);
+    }
+
+    /// <summary>选代表版本：优先版本号匹配（精确或结尾匹配，本地版本可能无 MC 前缀），否则取最新。</summary>
+    private static ModrinthVersion? PickRepresentativeVersion(List<ModrinthVersion> versions, string? modVersion)
+    {
+        if (versions.Count == 0) return null;
+        if (!string.IsNullOrEmpty(modVersion))
+        {
+            var exact = versions.FirstOrDefault(v =>
+                string.Equals(v.VersionNumber, modVersion, StringComparison.OrdinalIgnoreCase) ||
+                v.VersionNumber.EndsWith($"-{modVersion}", StringComparison.OrdinalIgnoreCase));
+            if (exact != null) return exact;
+        }
+        return versions[0]; // 已按 date_published 降序
+    }
+
+    /// <summary>构造缺失前置虚拟节点（名字优先级：项目 Title → 依赖里记录的 name → ID）。</summary>
+    private ModOutputModel CreateMissingNode(string id, ModrinthProject? proj, List<ModOutputModel> results)
+    {
+        return new ModOutputModel
+        {
+            Id = id,
+            FileName = proj?.Slug != null ? $"<missing: {proj.Slug}>" : $"<missing: {id}>",
+            ModName = proj?.Title
+                ?? results.SelectMany(r => r.Dependencies)
+                    .FirstOrDefault(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase))?.Name
+                ?? id,
+            ModIconUrl = proj?.IconUrl,
+            ModChineseName = proj != null ? _wiki.Lookup(proj.Slug) : null,
+            IsMissingDep = true,
+            CompatibleLoaders = proj?.Loaders
+                .Select(l => LoaderMap.TryGetValue(l, out var m) ? m : l).ToList() ?? [],
+            CompatibleMcVersions = proj?.GameVersions ?? [],
+        };
+    }
+
     /// <summary>
     /// 把 CF 数据交叉合并进 Modrinth 命中的 output：
     /// 依赖/版本/loader 取并集（按 Modrinth ID 去重），图标 Modrinth 优先 CF 兜底。

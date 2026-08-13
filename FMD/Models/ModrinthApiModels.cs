@@ -86,6 +86,9 @@ public class ModrinthVersion
 
     [JsonPropertyName("dependencies")]
     public List<ModrinthDependency> Dependencies { get; set; } = [];
+
+    [JsonPropertyName("date_published")]
+    public DateTime DatePublished { get; set; }
 }
 
 public class ModrinthDependency

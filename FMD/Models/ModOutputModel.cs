@@ -24,6 +24,10 @@ public class ModOutputModel
     [JsonPropertyName("isMissingDep")]
     public bool IsMissingDep { get; set; }
 
+    /// <summary>是否为 slug 兜底识别的本地 mod（依赖未知，供展开传递依赖时使用）。不写入输出 JSON。</summary>
+    [JsonIgnore]
+    public bool IsSlugFallback { get; set; }
+
     /// <summary>文件名（如 jei-1.20.1-15.2.0.27.jar）</summary>
     [JsonPropertyName("fileName")]
     public string FileName { get; set; } = "";

@@ -33,6 +33,8 @@ public partial class MainWindow : Window
     private readonly LoaderVersionClient _loaderVersionClient = new();
     /// <summary>加载器版本拉取请求序号：用于丢弃过期的异步结果。</summary>
     private int _loaderVersionFetchId;
+    /// <summary>推测出的加载器版本需求：待第三框列表拉取后匹配消费。</summary>
+    private string? _pendingLoaderVersion;
     private ModBoxViewModel? _dragging;
     private Point _dragStartPos;
     private double _dragStartX, _dragStartY;
@@ -333,11 +335,70 @@ public partial class MainWindow : Window
         foreach (var l in results.SelectMany(m => m.CompatibleLoaders).Distinct())
             if (!_vm.LoaderOptions.Contains(l)) _vm.LoaderOptions.Add(l);
 
-        // 兜底默认选择（启动联网失败时）
-        if (_vm.SelectedMcVersion == null)
+        // 推测：统计已加载 mod 的兼容信息，自动选中出现次数最多的 MC 版本 / 加载器 / 加载器版本
+        var (inferredMc, inferredLoader, inferredLoaderVersion) = InferFromMods(results);
+        if (inferredMc != null)
+            _vm.SelectedMcVersion = inferredMc;
+        else if (_vm.SelectedMcVersion == null)
             _vm.SelectedMcVersion = mcVersions.FirstOrDefault();
-        if (_vm.SelectedLoader == null)
+        if (inferredLoader != null)
+            _vm.SelectedLoader = inferredLoader;
+        else if (_vm.SelectedLoader == null)
             _vm.SelectedLoader = "Forge";
+        // 加载器版本需求先记下，等第三框列表拉取完成后按前缀匹配（RefreshLoaderVersionsAsync 消费）
+        _pendingLoaderVersion = inferredLoaderVersion;
+    }
+
+    /// <summary>
+    /// 从已加载的 mod 推测版本组合：多数投票，MC 版本平局取更新者，加载器平局按固定顺序（Forge 优先）。
+    /// 加载器版本为多数 mod 声明的加载器版本需求（如 [21.1,)），可能为 null。
+    /// </summary>
+    private static (string? Mc, string? Loader, string? LoaderVersion) InferFromMods(List<ModOutputModel> results)
+    {
+        var localMods = results.Where(m => !m.IsMissingDep).ToList();
+
+        var mc = localMods.SelectMany(m => m.CompatibleMcVersions)
+            .Where(IsMcVersionString)
+            .GroupBy(v => v)
+            .OrderByDescending(g => g.Count())
+            .ThenByDescending(g => VersionKey(g.Key))
+            .Select(g => g.Key)
+            .FirstOrDefault();
+
+        var loader = localMods.SelectMany(m => m.CompatibleLoaders)
+            .Where(DefaultLoaders.Contains)
+            .GroupBy(l => l)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => Array.IndexOf(DefaultLoaders, g.Key))
+            .Select(g => g.Key)
+            .FirstOrDefault();
+
+        var loaderVersion = localMods.Select(m => m.CompatibleLoaderVersions)
+            .Where(v => !string.IsNullOrEmpty(v))
+            .GroupBy(v => v!)
+            .OrderByDescending(g => g.Count())
+            .Select(g => g.Key)
+            .FirstOrDefault();
+
+        return (mc, loader, loaderVersion);
+    }
+
+    /// <summary>从加载器版本需求（如 [21.1,)）提取可匹配的前缀（至少一段点号，如 21.1）。太短无区分度则返回 null。</summary>
+    private static string? ExtractLoaderVersionPrefix(string? requirement)
+    {
+        if (string.IsNullOrEmpty(requirement)) return null;
+        var m = System.Text.RegularExpressions.Regex.Match(requirement, @"(\d+(?:\.\d+){0,3})");
+        if (!m.Success) return null;
+        var prefix = m.Groups[1].Value;
+        return prefix.Contains('.') ? prefix : null;
+    }
+
+    /// <summary>在已拉取的版本列表（降序）中取满足需求前缀的最新版本；无匹配返回 null。</summary>
+    private static string? PickInferredVersion(List<string> versions, string? requirement)
+    {
+        var prefix = ExtractLoaderVersionPrefix(requirement);
+        if (prefix == null) return null;
+        return versions.FirstOrDefault(v => v.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>是否为合法 MC 版本字符串（1.21.1 / 1.20.1-pre1 / 21w15a）。</summary>
@@ -382,7 +443,10 @@ public partial class MainWindow : Window
             if (id != _loaderVersionFetchId) return; // 已有更新的请求，丢弃旧结果
             _vm.LoaderVersionOptions.Clear();
             foreach (var v in versions) _vm.LoaderVersionOptions.Add(v);
-            _vm.SelectedLoaderVersion = versions.FirstOrDefault();
+            // 优先选中推测版本（按需求前缀匹配），否则选最新
+            var pending = _pendingLoaderVersion;
+            _pendingLoaderVersion = null;
+            _vm.SelectedLoaderVersion = PickInferredVersion(versions, pending) ?? versions.FirstOrDefault();
             _vm.IsLoaderVersionEnabled = versions.Count > 0;
         }
         catch (Exception ex)
@@ -498,37 +562,48 @@ public partial class MainWindow : Window
 
         try
         {
-            var (results, stats) = await Task.Run(async () =>
+            // 构建分析器（CF 可选支持：读 settings 决定是否启用）
+            var cache = new CacheStore();
+            cache.Load();
+            var client = new ModrinthClient(verbose: false, cache: cache);
+            var settings = new SettingsStore();
+            settings.Load();
+            CurseForgeClient? cfClient = null;
+            if (!string.IsNullOrWhiteSpace(settings.CurseForgeApiKey))
             {
-                var cache = new CacheStore();
-                cache.Load();
-                var client = new ModrinthClient(verbose: false, cache: cache);
+                cfClient = new CurseForgeClient();
+                cfClient.SetApiKey(settings.CurseForgeApiKey);
+            }
+            var analyzer = new ModAnalyzer(client, _wiki, cfClient, cache);
 
-                // CF 可选支持：读 settings 决定是否启用
-                var settings = new SettingsStore();
-                settings.Load();
-                CurseForgeClient? cfClient = null;
-                if (!string.IsNullOrWhiteSpace(settings.CurseForgeApiKey))
-                {
-                    cfClient = new CurseForgeClient();
-                    cfClient.SetApiKey(settings.CurseForgeApiKey);
-                }
+            var results = await Task.Run(() => analyzer.AnalyzeAsync(folderPath, (done, total, msg) =>
+            {
+                Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+                    _vm.StatusText = $"[{done}/{total}] {msg}");
+            }));
+            cache.Save();
 
-                var analyzer = new ModAnalyzer(client, _wiki, cfClient, cache);
-                var result = await analyzer.AnalyzeAsync(folderPath, (done, total, msg) =>
+            // 先推测版本组合（选中下拉框），再按推测值展开「依赖的依赖」
+            PopulateVersionOptions(results);
+            var mc = _vm.SelectedMcVersion;
+            var loader = _vm.SelectedLoader;
+            if (!string.IsNullOrEmpty(mc) && !string.IsNullOrEmpty(loader))
+            {
+                _vm.StatusText = "正在展开依赖的依赖...";
+                await Task.Run(() => analyzer.ExpandMissingDependenciesAsync(results, mc, loader, (done, total, msg) =>
                 {
                     Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
-                        _vm.StatusText = $"[{done}/{total}] {msg}");
-                });
-                cache.Save();
-                return (result, analyzer.LastStats);
-            });
+                        _vm.StatusText = $"[{done}/{total}] 依赖的依赖: {msg}");
+                }));
+                // 展开产生的新节点可能带出新版本/加载器，再次并入选项
+                PopulateVersionOptions(results);
+            }
 
             RenderMods(results);
-            PopulateVersionOptions(results);
-            _vm.StatusText = $"已加载 {results.Count} 个 Mod";
+            _vm.StatusText = $"已加载 {results.Count} 个 Mod · 推测: MC {_vm.SelectedMcVersion ?? "?"} / {_vm.SelectedLoader ?? "?"}";
 
-            // 更新统计面板
+            // 更新统计面板（展开后 LastStats 已刷新）
+            var stats = analyzer.LastStats;
             _vm.TotalMods = stats.TotalMods;
             _vm.LocalMods = stats.LocalMods;
             _vm.IdentifiedMods = stats.IdentifiedMods;
