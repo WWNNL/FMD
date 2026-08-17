@@ -28,6 +28,22 @@ public class ModOutputModel
     [JsonIgnore]
     public bool IsSlugFallback { get; set; }
 
+    /// <summary>本地 jar 的完整路径（仅本地节点；缺失前置为 null）。供右键删除本地文件使用，不写入输出 JSON。</summary>
+    [JsonIgnore]
+    public string? FilePath { get; set; }
+
+    /// <summary>是否为重复安装的 mod（同一项目 ID 出现多个本地 jar）。UI 用黄色高亮框标记，不写入输出 JSON。</summary>
+    [JsonIgnore]
+    public bool IsDuplicate { get; set; }
+
+    /// <summary>jar 内部声明的 MC 版本（fabric.mod.json / mods.toml，仅本地节点）。信息面板优先显示，不写入输出 JSON。</summary>
+    [JsonIgnore]
+    public List<string>? JarMcVersions { get; set; }
+
+    /// <summary>jar 内部声明的 MC 版本区间原文（如 [1.21,1.22)）。信息面板优先显示区间，不写入输出 JSON。</summary>
+    [JsonIgnore]
+    public string? JarMcVersionRange { get; set; }
+
     /// <summary>文件名（如 jei-1.20.1-15.2.0.27.jar）</summary>
     [JsonPropertyName("fileName")]
     public string FileName { get; set; } = "";

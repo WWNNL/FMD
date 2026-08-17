@@ -89,12 +89,26 @@ public class JarMetadataReader
         if (root.TryGetProperty("version", out var verProp)) meta.ModVersion = verProp.GetString();
         if (root.TryGetProperty("icon", out var iconProp)) meta.IconPath = iconProp.GetString();
 
-        // 依赖仅取自平台 API（对齐 PCL 方案），这里只读 Minecraft 版本要求
-        if (root.TryGetProperty("depends", out var dependsProp) && dependsProp.ValueKind == JsonValueKind.Object &&
-            dependsProp.TryGetProperty("minecraft", out var mcProp))
+        // 依赖：平台 API 可能漏标（如 CF 只标了部分），jar 内声明一并收集，分析器侧仅保留可解析的
+        if (root.TryGetProperty("depends", out var dependsProp) && dependsProp.ValueKind == JsonValueKind.Object)
         {
-            meta.McVersionRange = mcProp.GetString();
-            meta.McVersions = ExtractMcVersionsFromRange(meta.McVersionRange);
+            foreach (var dep in dependsProp.EnumerateObject())
+            {
+                if (dep.Name == "minecraft")
+                {
+                    meta.McVersionRange = dep.Value.GetString();
+                    meta.McVersions = ExtractMcVersionsFromRange(meta.McVersionRange);
+                    continue;
+                }
+                if (dep.Name is "fabricloader" or "java") continue;
+                string? depVer = dep.Value.ValueKind switch
+                {
+                    JsonValueKind.String => dep.Value.GetString(),
+                    JsonValueKind.Array => string.Join(" || ", dep.Value.EnumerateArray().Select(v => v.GetString())),
+                    _ => null
+                };
+                meta.Dependencies.Add(new JarDependency { ModId = dep.Name, VersionRange = depVer, DependencyType = "required" });
+            }
         }
 
         return meta;
@@ -107,7 +121,7 @@ public class JarMetadataReader
         var meta = new JarMetadata();
 
         // modLoader → loader type
-        var modLoaderMatch = Regex.Match(content, @"^\s*modLoader\s*=\s*""([^""]+)""", RegexOptions.Multiline);
+        var modLoaderMatch = Regex.Match(content, @"^\s*modLoader\s*=\s*[""']([^""']+)[""']", RegexOptions.Multiline);
         if (modLoaderMatch.Success)
         {
             meta.LoaderType = modLoaderMatch.Groups[1].Value.ToLowerInvariant() switch
@@ -119,7 +133,7 @@ public class JarMetadataReader
         }
 
         // loaderVersion
-        var lvMatch = Regex.Match(content, @"^\s*loaderVersion\s*=\s*""\[?([^,""]+)", RegexOptions.Multiline);
+        var lvMatch = Regex.Match(content, @"^\s*loaderVersion\s*=\s*[""']\[?([^,""']+)", RegexOptions.Multiline);
         if (lvMatch.Success) meta.LoaderVersionRange = lvMatch.Groups[1].Value;
 
         // [[mods]] block（块以下一个 [[ 结束；[^\n]* 允许 `]] #注释` 行尾）
@@ -135,19 +149,30 @@ public class JarMetadataReader
             meta.IconPath = ExtractTomlValue(block, "logoFile");
         }
 
-        // [[dependencies.xxx]] → 仅读 Minecraft 版本要求（依赖本身取自平台 API，对齐 PCL 方案）
+        // [[dependencies.xxx]] → 收集依赖声明 + Minecraft 版本要求
         // 块以下一个 [[ 或文件结尾结束（非贪婪）；[^\n]* 允许 `]] #注释` 行尾
         foreach (Match dm in Regex.Matches(content, @"\[\[dependencies\.([^\]]+)\]\][^\n]*\n(.*?)(?=\[\[|\z)", RegexOptions.Singleline))
         {
             var depName = dm.Groups[1].Value.Trim('"'); // 去掉引号：[[dependencies."modid"]] → modid
             var block = dm.Groups[2].Value;
             var depModId = ExtractTomlValue(block, "modId");
+            var depType = ExtractTomlValue(block, "type") ?? "required";
 
             if (depName == meta.ModId && depModId == "minecraft")
             {
                 meta.McVersionRange = ExtractTomlValue(block, "versionRange");
                 meta.McVersions = ExtractMcVersionsFromTomlRange(meta.McVersionRange);
+                continue;
             }
+            if (depModId is null or "minecraft" or "forge" or "neoforge" or "javafml") continue;
+
+            if (depName == meta.ModId)
+                meta.Dependencies.Add(new JarDependency
+                {
+                    ModId = depModId,
+                    VersionRange = ExtractTomlValue(block, "versionRange"),
+                    DependencyType = depType
+                });
         }
 
         return string.IsNullOrEmpty(meta.ModId) ? null : meta;
@@ -155,7 +180,8 @@ public class JarMetadataReader
 
     private static string? ExtractTomlValue(string block, string key)
     {
-        var m = Regex.Match(block, $@"^\s*{Regex.Escape(key)}\s*=\s*""([^""]*)""", RegexOptions.Multiline);
+        // 兼容单引号与双引号（部分 mod 的 mods.toml 用单引号，如 modId = 'mmr'）
+        var m = Regex.Match(block, $@"^\s*{Regex.Escape(key)}\s*=\s*[""']([^""']*)[""']", RegexOptions.Multiline);
         return m.Success ? m.Groups[1].Value : null;
     }
 
@@ -225,4 +251,15 @@ public class JarMetadata
     public string? LoaderVersionRange { get; set; }
     public string? McVersionRange { get; set; }
     public List<string> McVersions { get; set; } = [];
+    /// <summary>jar 内声明的依赖（平台 API 可能漏标，分析器侧仅保留可解析的）。</summary>
+    public List<JarDependency> Dependencies { get; set; } = [];
+}
+
+/// <summary>jar 内声明的一条依赖。</summary>
+public class JarDependency
+{
+    public string ModId { get; set; } = "";
+    public string? VersionRange { get; set; }
+    /// <summary>"required" / "optional" / "incompatible" / "embedded"。缺省按 required 处理（容错旧版 jar）。</summary>
+    public string DependencyType { get; set; } = "required";
 }

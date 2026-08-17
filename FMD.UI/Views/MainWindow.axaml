@@ -33,6 +33,9 @@
         <!-- Mod 方块层（直接 Canvas，无 Border 包裹） -->
         <Canvas x:Name="ModCanvas" Background="Transparent"/>
 
+        <!-- 选中描边层：位于所有方块之上，保证白框不被其他方块/图标遮挡 -->
+        <Canvas x:Name="SelectionLayer" IsHitTestVisible="False"/>
+
         <!-- 顶部工具栏 -->
         <Border Background="#CC0D1B2A" CornerRadius="0,0,8,8" Padding="10,6"
                 HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12,0"
@@ -109,19 +112,53 @@
             </StackPanel>
         </Border>
 
-        <!-- 左下统计面板 -->
+        <!-- 右上角信息面板（选中 mod 详情，与左下统计面板同风格） -->
+        <Border Background="#CC0D1B2A" CornerRadius="8" Padding="12,8"
+                HorizontalAlignment="Right" VerticalAlignment="Top" Margin="12"
+                IsHitTestVisible="False" Width="300">
+            <StackPanel Orientation="Vertical" Spacing="3">
+                <TextBlock Foreground="#8AB4F8" FontSize="12" FontWeight="Bold"
+                           Text="{Binding InfoFileName}" TextWrapping="Wrap" MaxWidth="276"/>
+                <TextBlock Foreground="#8AB4F8" FontSize="12">
+                    <Run Text="版本: "/>
+                    <Run Text="{Binding InfoVersion}" FontWeight="Bold"/>
+                </TextBlock>
+                <TextBlock Foreground="#8AB4F8" FontSize="12" TextWrapping="Wrap" MaxWidth="276">
+                    <Run Text="MC 版本: "/>
+                    <Run Text="{Binding InfoMcVersions}" FontWeight="Bold"/>
+                </TextBlock>
+                <TextBlock Foreground="#8AB4F8" FontSize="12" TextWrapping="Wrap" MaxWidth="276">
+                    <Run Text="加载器: "/>
+                    <Run Text="{Binding InfoLoaders}" FontWeight="Bold"/>
+                </TextBlock>
+                <TextBlock Foreground="#8AB4F8" FontSize="12" TextWrapping="Wrap" MaxWidth="276">
+                    <Run Text="加载器版本: "/>
+                    <Run Text="{Binding InfoLoaderVersion}" FontWeight="Bold"/>
+                </TextBlock>
+            </StackPanel>
+        </Border>
+
+        <!-- 左下统计面板（前三项可点击：选中对应的 Mod 分组） -->
         <Border Background="#CC0D1B2A" CornerRadius="8" Padding="12,8"
                 HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="12"
-                IsHitTestVisible="False">
+                IsHitTestVisible="True">
             <StackPanel Orientation="Vertical" Spacing="3">
-                <TextBlock Foreground="#8AB4F8" FontSize="12">
-                    <Run Text="总 Mod:"/>
-                    <Run Text="{Binding TotalMods}" FontWeight="Bold"/>
-                </TextBlock>
-                <TextBlock Foreground="#8AB4F8" FontSize="12">
-                    <Run Text="本地加载:"/>
-                    <Run Text="{Binding LocalMods}" FontWeight="Bold"/>
-                </TextBlock>
+                <Grid HorizontalAlignment="Left" Tag="All"
+                      PointerEntered="StatLabel_PointerEntered" PointerExited="StatLabel_PointerExited"
+                      PointerPressed="StatAll_Pressed">
+                    <TextBlock Foreground="#8AB4F8" FontSize="12">
+                        <Run Text="总 Mod:"/>
+                        <Run Text="{Binding TotalMods}" FontWeight="Bold"/>
+                    </TextBlock>
+                </Grid>
+                <Grid HorizontalAlignment="Left" Tag="Local"
+                      PointerEntered="StatLabel_PointerEntered" PointerExited="StatLabel_PointerExited"
+                      PointerPressed="StatLocal_Pressed">
+                    <TextBlock Foreground="#8AB4F8" FontSize="12">
+                        <Run Text="本地加载:"/>
+                        <Run Text="{Binding LocalMods}" FontWeight="Bold"/>
+                    </TextBlock>
+                </Grid>
                 <TextBlock Foreground="#8AB4F8" FontSize="12">
                     <Run Text="已识别:"/>
                     <Run Text="{Binding IdentifiedMods}" FontWeight="Bold" Foreground="#6EE7A0"/>
@@ -136,10 +173,22 @@
                     <Run Text="CurseForge 命中:"/>
                     <Run Text="{Binding CfHits}" FontWeight="Bold" Foreground="#6EE7A0"/>
                 </TextBlock>
-                <TextBlock Foreground="#8AB4F8" FontSize="12">
-                    <Run Text="缺失依赖:"/>
-                    <Run Text="{Binding MissingDeps}" FontWeight="Bold" Foreground="#E7C46E"/>
-                </TextBlock>
+                <Grid HorizontalAlignment="Left" Tag="Missing"
+                      PointerEntered="StatLabel_PointerEntered" PointerExited="StatLabel_PointerExited"
+                      PointerPressed="StatMissing_Pressed">
+                    <TextBlock Foreground="#8AB4F8" FontSize="12">
+                        <Run Text="缺失依赖:"/>
+                        <Run Text="{Binding MissingDeps}" FontWeight="Bold" Foreground="#E7C46E"/>
+                    </TextBlock>
+                </Grid>
+                <Grid HorizontalAlignment="Left" Tag="Dup"
+                      PointerEntered="StatLabel_PointerEntered" PointerExited="StatLabel_PointerExited"
+                      PointerPressed="StatDup_Pressed">
+                    <TextBlock Foreground="#8AB4F8" FontSize="12">
+                        <Run Text="重复 mod:"/>
+                        <Run Text="{Binding DuplicateCount}" FontWeight="Bold" Foreground="#E7C46E"/>
+                    </TextBlock>
+                </Grid>
                 <TextBlock Foreground="#8AB4F8" FontSize="12">
                     <Run Text="缓存命中:"/>
                     <Run Text="{Binding CacheHits}" FontWeight="Bold" Foreground="#6EE7A0"/>

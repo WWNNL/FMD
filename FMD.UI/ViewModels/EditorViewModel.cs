@@ -18,6 +18,7 @@ public partial class EditorViewModel : ObservableObject
     [ObservableProperty] private int _identifiedMods;
     [ObservableProperty] private int _unidentifiedMods;
     [ObservableProperty] private int _missingDeps;
+    [ObservableProperty] private int _duplicateCount;
     [ObservableProperty] private int _modrinthHits;
     [ObservableProperty] private int _cfHits;
     [ObservableProperty] private int _cacheHits;
@@ -32,6 +33,13 @@ public partial class EditorViewModel : ObservableObject
     [ObservableProperty] private string? _selectedLoaderVersion;
     /// <summary>第三框是否可用（需要已选中具体的 MC 版本与加载器）。</summary>
     [ObservableProperty] private bool _isLoaderVersionEnabled;
+
+    /// <summary>右上角信息面板：选中 mod 的详情</summary>
+    [ObservableProperty] private string _infoFileName = "未选中任何 mod";
+    [ObservableProperty] private string _infoVersion = "-";
+    [ObservableProperty] private string _infoMcVersions = "-";
+    [ObservableProperty] private string _infoLoaders = "-";
+    [ObservableProperty] private string _infoLoaderVersion = "-";
 
     /// <summary>所有 Mod 方块</summary>
     public ObservableCollection<ModBoxViewModel> ModBoxes { get; } = [];

@@ -34,6 +34,34 @@ public class ModAnalyzer
         return ExcludedDeps.Contains(id);
     }
 
+    /// <summary>CF 占位项目：名称或 slug 为自动生成的 project-{数字}（通常是已删除/未命名的项目），无有效信息。</summary>
+    private static bool IsCfPlaceholder(CfMod? mod)
+    {
+        if (mod == null) return false;
+        return System.Text.RegularExpressions.Regex.IsMatch(mod.Name ?? "", @"^project-\d+$") ||
+               System.Text.RegularExpressions.Regex.IsMatch(mod.Slug ?? "", @"^project-\d+$");
+    }
+
+    /// <summary>去掉加载器名前缀：neoforge-21.1.214 → 21.1.214；无连字符返回原样。</summary>
+    private static string StripLoaderSuffix(string name)
+    {
+        var idx = name.IndexOf('-');
+        return idx > 0 ? name[..idx] : name;
+    }
+
+    /// <summary>提取 CF 文件的具体加载器版本（type==2 项，多个用「、」连接；无则 null）。</summary>
+    private static string? ExtractCfLoaderVersions(CfFile cfFile)
+    {
+        var versions = (cfFile.SortableGameVersions ?? [])
+            .Where(s => s.GameVersionTypeId == 2 && !string.IsNullOrEmpty(s.GameVersionName))
+            .Select(s => s.GameVersionName!)
+            .Select(StripLoaderSuffix)
+            .Where(v => v.Contains('.') && v.Any(char.IsDigit))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return versions.Count > 0 ? string.Join("、", versions) : null;
+    }
+
     public ModAnalyzer(ModrinthClient client, WikiDatabase wiki,
         CurseForgeClient? cfClient = null, CacheStore? cache = null)
     {
@@ -62,7 +90,8 @@ public class ModAnalyzer
             return [];
         }
 
-        var jarPaths = Directory.GetFiles(folderPath, "*.jar", SearchOption.AllDirectories);
+        // 只扫描 mods 根目录（对齐 PCL 常规行为：星图 = 一个整合包，子文件夹里的文件不加载）
+        var jarPaths = Directory.GetFiles(folderPath, "*.jar", SearchOption.TopDirectoryOnly);
         var total = jarPaths.Length;
         Console.WriteLine($"[Info] Found {total} .jar files");
         Report(0, total, "计算 SHA1...");
@@ -204,7 +233,11 @@ public class ModAnalyzer
             index++;
             Console.WriteLine($"[{index}/{jarInfos.Count}] {info.FileName}");
 
-            var output = new ModOutputModel { FileName = info.FileName };
+            var output = new ModOutputModel { FileName = info.FileName, FilePath = info.Path };
+            // jar 内部声明的 MC 版本与区间（信息面板优先显示，比项目级版本列表更准确）
+            if (info.Meta?.McVersions is { Count: > 0 } mv)
+                output.JarMcVersions = mv;
+            output.JarMcVersionRange = info.Meta?.McVersionRange;
 
             if (versionFiles.TryGetValue(info.Sha1, out var vf))
             {
@@ -257,21 +290,29 @@ public class ModAnalyzer
                         output.Id = mrId;
                         output.ModName = cfMod.Name;
                         output.ModIconUrl = cfMod.Logo?.Url;
-                        // loaders（gameVersionTypeId==2）
+                        // 版本：CF 数据不带版本号，取 jar 内部声明（mods.toml）
+                        if (info.Meta?.ModVersion != null && !info.Meta.ModVersion.Contains("${"))
+                            output.ModVersion = info.Meta.ModVersion;
+                        // loaders（gameVersionTypeId==2，去掉版本后缀：neoforge-21.1.214 → NeoForge）
                         output.CompatibleLoaders = (cfFileOnly.SortableGameVersions ?? [])
                             .Where(s => s.GameVersionTypeId == 2)
                             .Select(s => s.GameVersionName ?? "")
                             .Where(s => !string.IsNullOrEmpty(s))
-                            .Select(l => LoaderMap.TryGetValue(l.ToLowerInvariant(), out var mm) ? mm : l)
+                            .Select(l => LoaderMap.TryGetValue(StripLoaderSuffix(l).ToLowerInvariant(), out var mm) ? mm : l)
                             .Distinct(StringComparer.OrdinalIgnoreCase)
                             .ToList();
+                        // 具体加载器版本（neoforge-21.1.214 → 21.1.214）
+                        output.CompatibleLoaderVersions = ExtractCfLoaderVersions(cfFileOnly);
                         output.CompatibleMcVersions = cfFileOnly.GameVersions ?? [];
                         // 依赖（required，翻译成 Modrinth ID）
                         foreach (var dep in cfFileOnly.Dependencies?.Where(d => d.IsRequired) ?? [])
                         {
-                            var depName = cfMods.TryGetValue(dep.ModId, out var dm) ? dm.Name : dep.ModId.ToString();
-                            var depId = cfMods.TryGetValue(dep.ModId, out var dm2) &&
-                                        cfSlugToMrId.TryGetValue(dm2.Slug, out var drid)
+                            // CF 占位项目（已删除/未命名，名称形如 project-1576061）：无有效信息，跳过
+                            var cfDepMod = cfMods.TryGetValue(dep.ModId, out var dm0) ? dm0 : null;
+                            if (IsCfPlaceholder(cfDepMod)) continue;
+                            var depName = cfDepMod != null ? cfDepMod.Name : dep.ModId.ToString();
+                            var depId = cfDepMod != null &&
+                                        cfSlugToMrId.TryGetValue(cfDepMod.Slug, out var drid)
                                 ? drid
                                 : $"cf:{dep.ModId}";
                             if (IsExcludedDep(depId)) continue;
@@ -301,6 +342,10 @@ public class ModAnalyzer
                     Console.WriteLine("    ✗ Not found");
                 }
             }
+
+            // 补充 mod 版本（来自本地 mods.toml，如 CF 识别路径未携带版本号）
+            if (string.IsNullOrEmpty(output.ModVersion) && info.Meta?.ModVersion != null && !info.Meta.ModVersion.Contains("${"))
+                output.ModVersion = info.Meta.ModVersion;
 
             // 补充 loader version（来自本地 mods.toml）
             if (output.CompatibleLoaderVersions == null && info.Meta?.LoaderVersionRange != null)
@@ -370,6 +415,70 @@ public class ModAnalyzer
                 result.CompatibleMcVersions = foundProject.GameVersions;
 
                 Console.WriteLine($"    ↳ Slug fallback hit: {foundProject.Slug} → {foundProject.Title}");
+            }
+        }
+
+        // ═══ 本地元数据依赖补齐：jar 内声明但平台 API 漏标的 required 依赖 ═══
+        // 仅保留能解析到真实项目的 modId（本地 modId / 已有节点名称 / slug 查询），
+        // 解析不了的直接丢弃，避免虚假节点。
+        {
+            // 1. 本地 jar modId → 项目 ID
+            var localModIdToProjectId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < results.Count && i < jarInfos.Count; i++)
+            {
+                var meta = jarInfos[i].Meta;
+                if (string.IsNullOrEmpty(meta?.ModId)) continue;
+                var pid = results[i].Id;
+                if (string.IsNullOrEmpty(pid)) continue;
+                localModIdToProjectId[meta.ModId] = pid;
+            }
+            // 2. 已有节点名称（归一化）→ 项目 ID
+            var knownNameToId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in results)
+                if (!string.IsNullOrEmpty(r.Id) && !string.IsNullOrEmpty(r.ModName))
+                    knownNameToId.TryAdd(NormalizeDepName(r.ModName), r.Id);
+
+            // 3. 收集未解析的本地 required modId → slug 批量查询
+            var unresolved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < results.Count && i < jarInfos.Count; i++)
+            {
+                var meta = jarInfos[i].Meta;
+                if (meta == null || string.IsNullOrEmpty(results[i].Id)) continue;
+                foreach (var dep in meta.Dependencies)
+                {
+                    if (!string.Equals(dep.DependencyType, "required", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.IsNullOrEmpty(dep.ModId)) continue;
+                    if (dep.ModId is "minecraft" or "forge" or "neoforge" or "javafml" or "java" or "fabricloader") continue;
+                    if (localModIdToProjectId.ContainsKey(dep.ModId)) continue;
+                    if (knownNameToId.ContainsKey(NormalizeDepName(dep.ModId))) continue;
+                    unresolved.Add(dep.ModId);
+                }
+            }
+            if (unresolved.Count > 0)
+            {
+                var unresolvedList = unresolved.ToList();
+                var slugResults = await _client.TryGetProjectsBySlugBatchAsync(unresolvedList.Select(ToSlugCandidate));
+                for (int k = 0; k < unresolvedList.Count; k++)
+                    if (slugResults[k] != null)
+                        localModIdToProjectId[unresolvedList[k]] = slugResults[k]!.Id;
+            }
+
+            // 4. 合并到结果（已按项目 ID 去重）
+            for (int i = 0; i < results.Count && i < jarInfos.Count; i++)
+            {
+                var meta = jarInfos[i].Meta;
+                var result = results[i];
+                if (meta == null || string.IsNullOrEmpty(result.Id)) continue;
+                foreach (var dep in meta.Dependencies)
+                {
+                    if (!string.Equals(dep.DependencyType, "required", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.IsNullOrEmpty(dep.ModId)) continue;
+                    if (!localModIdToProjectId.TryGetValue(dep.ModId, out var projectId)) continue;
+                    if (result.Dependencies.Any(d => string.Equals(d.Id, projectId, StringComparison.OrdinalIgnoreCase))) continue;
+                    var targetName = results.FirstOrDefault(r => string.Equals(r.Id, projectId, StringComparison.OrdinalIgnoreCase))?.ModName
+                        ?? projectId;
+                    result.Dependencies.Add(new DependencyInfo { Id = projectId, Name = targetName, VersionRange = dep.VersionRange });
+                }
             }
         }
 
@@ -472,6 +581,26 @@ public class ModAnalyzer
                     continue;
                 results.Add(CreateMissingNode(missingId, allDepProjects.GetValueOrDefault(missingId), results));
                 presentProjectIds.Add(missingId);
+            }
+        }
+
+        // ═══ 依赖名回填：缺失前置补齐后节点已齐，名称仍为原始 ID 的换成节点名 ═══
+        foreach (var result in results)
+        {
+            for (int j = 0; j < result.Dependencies.Count; j++)
+            {
+                var dep = result.Dependencies[j];
+                if (dep.Name == null || string.Equals(dep.Name, dep.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    var node = results.FirstOrDefault(r => string.Equals(r.Id, dep.Id, StringComparison.OrdinalIgnoreCase));
+                    if (node?.ModName != null && !string.Equals(node.ModName, dep.Id, StringComparison.OrdinalIgnoreCase))
+                        result.Dependencies[j] = new DependencyInfo
+                        {
+                            Id = dep.Id,
+                            Name = node.ModName,
+                            VersionRange = dep.VersionRange
+                        };
+                }
             }
         }
 
@@ -661,7 +790,10 @@ public class ModAnalyzer
             var existingIds = new HashSet<string>(output.Dependencies.Select(d => d.Id), StringComparer.OrdinalIgnoreCase);
             foreach (var dep in cfFile.Dependencies.Where(d => d.IsRequired))
             {
-                var name = cfMods.TryGetValue(dep.ModId, out var dm) ? dm.Name : dep.ModId.ToString();
+                // CF 占位项目（已删除/未命名，名称形如 project-1576061）：无有效信息，跳过
+                var cfDepMod = cfMods.TryGetValue(dep.ModId, out var dm) ? dm : null;
+                if (IsCfPlaceholder(cfDepMod)) continue;
+                var name = cfDepMod != null ? cfDepMod.Name : dep.ModId.ToString();
                 // 先按名称匹配已有依赖：同名 = 同一个 mod，复用已有 Modrinth ID（处理 CF/Modrinth slug 不一致的情况）
                 var existingByName = output.Dependencies.FirstOrDefault(d =>
                     !string.IsNullOrEmpty(d.Name) &&
@@ -698,10 +830,14 @@ public class ModAnalyzer
             .Where(s => s.GameVersionTypeId == 2)
             .Select(s => s.GameVersionName ?? "")
             .Where(s => !string.IsNullOrEmpty(s))
-            .Select(l => LoaderMap.TryGetValue(l.ToLowerInvariant(), out var m) ? m : l);
+            .Select(l => LoaderMap.TryGetValue(StripLoaderSuffix(l).ToLowerInvariant(), out var m) ? m : l);
         var mergedLoaders = new HashSet<string>(output.CompatibleLoaders, StringComparer.OrdinalIgnoreCase);
         foreach (var l in cfLoaders) mergedLoaders.Add(l);
         output.CompatibleLoaders = mergedLoaders.ToList();
+
+        // 具体加载器版本（neoforge-21.1.214 → 21.1.214）
+        var cfLoaderVer = ExtractCfLoaderVersions(cfFile);
+        if (cfLoaderVer != null) output.CompatibleLoaderVersions = cfLoaderVer;
 
         // 图标兜底：Modrinth 没有时用 CF logo
         if (string.IsNullOrEmpty(output.ModIconUrl))
@@ -710,6 +846,10 @@ public class ModAnalyzer
             output.ModIconUrl = cfMod?.Logo?.Url;
         }
     }
+
+    /// <summary>modId → slug 候选（camelCase → kebab-case、下划线 → 连字符、小写）。</summary>
+    private static string ToSlugCandidate(string modId)
+        => System.Text.RegularExpressions.Regex.Replace(modId, "([a-z0-9])([A-Z])", "$1-$2").Replace('_', '-').ToLowerInvariant();
 
     /// <summary>归一化依赖名称：去括号内容（平台/版本后缀）、空格、标点，小写。用于同名合并判断。</summary>
     private static string NormalizeDepName(string name)

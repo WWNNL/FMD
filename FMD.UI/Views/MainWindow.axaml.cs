@@ -37,13 +37,45 @@ public partial class MainWindow : Window
     private string? _pendingLoaderVersion;
     private ModBoxViewModel? _dragging;
     private Point _dragStartPos;
-    private double _dragStartX, _dragStartY;
+    /// <summary>组拖动时各方块在拖动开始时的位置（用于整体平移，保持相对位置）。</summary>
+    private readonly Dictionary<ModBoxViewModel, (double X, double Y)> _dragStartPositions = [];
     private readonly List<Avalonia.Controls.Shapes.Path> _lines = [];
+    /// <summary>连接 → 其线条与箭头视觉（右键删除节点时移除）。</summary>
+    private readonly Dictionary<ConnectionViewModel, (Avalonia.Controls.Shapes.Path Curve, Avalonia.Controls.Shapes.Polygon Arrow)> _connVisuals = [];
+    /// <summary>最近一次加载的 mods 文件夹与结果（右键删除本地文件用）。</summary>
+    private string? _modsFolder;
+    private List<ModOutputModel>? _lastResults;
     private int _zCounter;
     /// <summary>所有 Mod 的名称标签引用，缩放变化时批量更新可见性以减少渲染开销。</summary>
     private readonly Dictionary<ModBoxViewModel, TextBlock> _labels = [];
     /// <summary>低于此缩放比例隐藏标签。</summary>
     private const double LabelMinScale = 0.5;
+    /// <summary>当前选中的方块集合（白色描边渲染在顶层 SelectionLayer）。</summary>
+    private readonly HashSet<ModBoxViewModel> _selectedBoxes = [];
+    /// <summary>每个选中方块的描边（渲染在顶层 SelectionLayer，不被其他方块/图标遮挡）。</summary>
+    private readonly Dictionary<ModBoxViewModel, Border> _selectionOutlines = [];
+    /// <summary>重复 mod 的黄色高亮框（套在方块外一圈，常驻显示）。</summary>
+    private readonly Dictionary<ModBoxViewModel, Border> _dupOutlines = [];
+    /// <summary>框选：按下位置（ModCanvas 世界坐标）。</summary>
+    private Point? _marqueeStart;
+    /// <summary>框选：是否已进入框选模式（位移超过阈值）。</summary>
+    private bool _isMarquee;
+    /// <summary>框选按下时是否按住 Ctrl（Ctrl 框选为累加选中）。</summary>
+    private bool _marqueeCtrl;
+    /// <summary>空白处右键菜单（手动打开）。</summary>
+    private ContextMenu? _canvasMenu;
+    /// <summary>当前已打开的右键菜单（打开新菜单前先关闭，保证同一时刻只有一个）。</summary>
+    private ContextMenu? _openMenu;
+    /// <summary>框选矩形（渲染在 SelectionLayer；用 Border 保证渲染可靠）。</summary>
+    private readonly Border _marqueeRect = new()
+    {
+        BorderBrush = Brushes.White,
+        BorderThickness = new Thickness(1.5),
+        Background = new SolidColorBrush(Color.FromArgb(0x33, 0x8A, 0xB4, 0xF8)),
+        CornerRadius = new CornerRadius(2),
+        IsHitTestVisible = false,
+        IsVisible = false,
+    };
 
     public MainWindow()
     {
@@ -54,6 +86,11 @@ public partial class MainWindow : Window
         RootGrid.PointerPressed += OnPointerPressed;
         RootGrid.PointerReleased += OnPointerReleased;
         RootGrid.PointerMoved += OnPointerMoved;
+        // 空白处右键菜单：有选中 → 批量删除；无选中 → 提示
+        _canvasMenu = CreateStyledMenu();
+        // 注意：不再挂 ModCanvas.ContextMenu——Avalonia 的 ContextMenu 命中测试不认
+        // RenderTransform（平移/缩放后只有初始区域能弹出），改为在 OnPointerPressed 手动打开；
+        // 内容也在打开前同步填充（手动 Open 不触发 Opening 事件）
         // 在 Window 层监听滚轮事件，确保以光标为中心缩放
         this.AddHandler(PointerWheelChangedEvent, OnPointerWheel,
             Avalonia.Interactivity.RoutingStrategies.Bubble, handledEventsToo: true);
@@ -67,6 +104,7 @@ public partial class MainWindow : Window
         // 网格层设为超大尺寸
         SmallGridLayer.Width = SmallGridLayer.Height = 100000;
         BigGridLayer.Width = BigGridLayer.Height = 100000;
+        SelectionLayer.Children.Add(_marqueeRect);
 
         // 初始化变换
         // Mod/箭头层：缩放 + 平移
@@ -80,7 +118,7 @@ public partial class MainWindow : Window
         BigGridLayer.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Left;
         BigGridLayer.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top;
 
-        foreach (var layer in new Visual[] { ModCanvas, ArrowCanvas })
+        foreach (var layer in new Visual[] { ModCanvas, ArrowCanvas, SelectionLayer })
         {
             layer.RenderTransformOrigin = RelativePoint.TopLeft;
             layer.RenderTransform = tg;
@@ -180,20 +218,55 @@ public partial class MainWindow : Window
 
     private void OnPointerPressed(object? s, PointerPressedEventArgs e)
     {
+        if (e.GetCurrentPoint(RootGrid).Properties.IsRightButtonPressed)
+        {
+            // 空白处右键：手动打开画布菜单（内容在打开前同步填充）
+            RefreshCanvasMenu();
+            if (_canvasMenu != null) OpenContextMenu(_canvasMenu, RootGrid);
+            return;
+        }
         if (e.GetCurrentPoint(RootGrid).Properties.IsMiddleButtonPressed)
         {
             _isPanning = true;
             _lastMouse = e.GetPosition(RootGrid);
             Cursor = new Cursor(StandardCursorType.SizeAll);
             e.Handled = true;
+            return;
+        }
+        if (e.GetCurrentPoint(RootGrid).Properties.IsLeftButtonPressed)
+        {
+            // 空白画布左键：开始框选（方块内的按下会先被处理并标记 Handled，不会到这里）
+            // 用 ScreenToWorld 显式换算世界坐标，避免依赖变换画布上 GetPosition 的行为
+            _marqueeStart = ScreenToWorld(e.GetPosition(RootGrid));
+            _isMarquee = false;
+            _marqueeCtrl = e.KeyModifiers.HasFlag(KeyModifiers.Control);
+            // 捕获指针：框选拖出画布/窗口也能持续收到移动与释放事件
+            e.Pointer.Capture(RootGrid);
         }
     }
 
     private void OnPointerReleased(object? s, PointerReleasedEventArgs e)
     {
-        if (!_isPanning) return;
-        _isPanning = false;
-        Cursor = Cursor.Default;
+        if (_isPanning)
+        {
+            _isPanning = false;
+            Cursor = Cursor.Default;
+        }
+        if (_marqueeStart != null)
+        {
+            if (_isMarquee)
+            {
+                // 框选结束：保持矩形扫过的选中集
+                _marqueeRect.IsVisible = false;
+            }
+            else
+            {
+                // 空白处短按：清除选中（按住 Ctrl 时保留当前选中）
+                if (!_marqueeCtrl) SelectBoxes([]);
+            }
+            _marqueeStart = null;
+            _isMarquee = false;
+        }
     }
 
     private void OnPointerMoved(object? s, PointerEventArgs e)
@@ -212,11 +285,50 @@ public partial class MainWindow : Window
         }
         if (_dragging != null)
         {
-            var mp = e.GetPosition(ModCanvas);
-            _dragging.X = _dragStartX + (mp.X - _dragStartPos.X);
-            _dragging.Y = _dragStartY + (mp.Y - _dragStartPos.Y);
+            // 组拖动：整个选中集合整体平移，保持相对位置（世界坐标用 ScreenToWorld 显式换算）
+            var mp = ScreenToWorld(e.GetPosition(RootGrid));
+            foreach (var (box, (sx, sy)) in _dragStartPositions)
+            {
+                box.X = sx + (mp.X - _dragStartPos.X);
+                box.Y = sy + (mp.Y - _dragStartPos.Y);
+            }
             UpdateConnections();
+            return;
         }
+        if (_marqueeStart is { } start &&
+            e.GetCurrentPoint(RootGrid).Properties.IsLeftButtonPressed)
+        {
+            var mp = ScreenToWorld(e.GetPosition(RootGrid));
+            if (!_isMarquee && (Math.Abs(mp.X - start.X) > 3 || Math.Abs(mp.Y - start.Y) > 3))
+            {
+                _isMarquee = true;
+                // 激活时置顶框选矩形，避免被后加入的选中描边盖住
+                SelectionLayer.Children.Remove(_marqueeRect);
+                SelectionLayer.Children.Add(_marqueeRect);
+            }
+            if (_isMarquee) UpdateMarquee(mp);
+        }
+    }
+
+    /// <summary>更新框选矩形并实时选中与之相交的方块。</summary>
+    private void UpdateMarquee(Point current)
+    {
+        var start = _marqueeStart!.Value;
+        var left = Math.Min(start.X, current.X);
+        var top = Math.Min(start.Y, current.Y);
+        var width = Math.Abs(current.X - start.X);
+        var height = Math.Abs(current.Y - start.Y);
+        Canvas.SetLeft(_marqueeRect, left);
+        Canvas.SetTop(_marqueeRect, top);
+        _marqueeRect.Width = width;
+        _marqueeRect.Height = height;
+        _marqueeRect.IsVisible = true;
+
+        var rect = new Rect(left, top, width, height);
+        var hits = _vm.ModBoxes.Where(b =>
+            rect.Intersects(new Rect(b.X, b.Y, ModBoxViewModel.BoxSize, ModBoxViewModel.BoxSize))).ToList();
+        // Ctrl 框选：在现有选中基础上累加
+        SelectBoxes(_marqueeCtrl ? _selectedBoxes.Union(hits).ToList() : hits);
     }
 
     private void ZoomAt(double factor, double cx, double cy)
@@ -272,12 +384,16 @@ public partial class MainWindow : Window
 
     private void ClearCanvas()
     {
+        SelectBoxes([]); // 先取消选中（解绑拖动跟随），避免引用已移除的方块
+        foreach (var box in _dupOutlines.Keys.ToList())
+            RemoveDupOutline(box);
         ModCanvas.Children.Clear();
         ArrowCanvas.Children.Clear();
         _vm.ModBoxes.Clear();
         _vm.Connections.Clear();
         _lines.Clear();
         _labels.Clear();
+        _connVisuals.Clear();
     }
 
     private void ResetStats()
@@ -401,6 +517,28 @@ public partial class MainWindow : Window
         return versions.FirstOrDefault(v => v.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// 压缩显示 MC 版本集合：单个原样；两个为区间（如 1.20.1 - 1.21.1）；
+    /// 多个按 major.minor 分组，组内 ≥3 个压缩为区间（1.21.1 - 1.21.11），稀疏的照列。
+    /// </summary>
+    private static string SummarizeMcVersions(List<string> versions)
+    {
+        if (versions.Count == 0) return "-";
+        if (versions.Count == 1) return versions[0];
+        if (versions.Count == 2)
+        {
+            var pair = versions.OrderBy(VersionKey).ToList();
+            return $"{pair[0]} - {pair[1]}";
+        }
+        var parts = new List<string>();
+        foreach (var g in versions.OrderBy(VersionKey).GroupBy(v => string.Join('.', v.Split('.').Take(2))))
+        {
+            var items = g.ToList();
+            parts.Add(items.Count >= 3 ? $"{items[0]} - {items[^1]}" : string.Join("、", items));
+        }
+        return string.Join("、", parts);
+    }
+
     /// <summary>是否为合法 MC 版本字符串（1.21.1 / 1.20.1-pre1 / 21w15a）。</summary>
     private static bool IsMcVersionString(string s)
         => System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d+\.\d+(\.\d+)*([-+].*)?$") ||
@@ -480,7 +618,10 @@ public partial class MainWindow : Window
         {
             // 异步一下，避免阻塞 UI 线程
             var results = await Task.Run(() => BuildMockData());
+            _lastResults = results;
+            _modsFolder = null;
             RenderMods(results);
+            UpdateDuplicateHighlights();
             PopulateVersionOptions(results);
             _vm.StatusText = $"测试数据：{results.Count} 个 Mod";
 
@@ -508,6 +649,8 @@ public partial class MainWindow : Window
         {
             // ── 命中的 mod（Modrinth 识别成功）──
             new() { Id = "AAA001", FileName = "jei-1.20.1.jar",           ModName = "Just Enough Items", ModVersion = "15.2.0.27", CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
+            // 重复安装的 mod（与 JEI 同一项目 ID，演示黄色高亮框）
+            new() { Id = "AAA001", FileName = "jei-1.20.1-old.jar",       ModName = "Just Enough Items", ModVersion = "15.2.0.25", CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
             new() { Id = "AAA002", FileName = "jade-1.20.1.jar",           ModName = "Jade",              ModVersion = "11.6.0",     CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
             new() { Id = "AAA003", FileName = "wthit-1.20.1.jar",          ModName = "WTHIT",             ModVersion = "8.4.0",      CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
             new() { Id = "AAA004", FileName = "create-1.20.1.jar",         ModName = "Create",            ModVersion = "6.0.0",      CompatibleMcVersions = ["1.20.1"], CompatibleLoaders = ["Forge"] },
@@ -582,6 +725,8 @@ public partial class MainWindow : Window
                     _vm.StatusText = $"[{done}/{total}] {msg}");
             }));
             cache.Save();
+            _lastResults = results;
+            _modsFolder = folderPath;
 
             // 先推测版本组合（选中下拉框），再按推测值展开「依赖的依赖」
             PopulateVersionOptions(results);
@@ -600,6 +745,7 @@ public partial class MainWindow : Window
             }
 
             RenderMods(results);
+            UpdateDuplicateHighlights();
             _vm.StatusText = $"已加载 {results.Count} 个 Mod · 推测: MC {_vm.SelectedMcVersion ?? "?"} / {_vm.SelectedLoader ?? "?"}";
 
             // 更新统计面板（展开后 LastStats 已刷新）
@@ -709,6 +855,7 @@ public partial class MainWindow : Window
                 // 箭头后加 → 显示在直线上方
                 ArrowCanvas.Children.Add(curve);
                 ArrowCanvas.Children.Add(arrow);
+                _connVisuals[conn] = (curve, arrow);
                 conn.PropertyChanged += (_, _) =>
                 {
                     UpdateLine(curve, conn);
@@ -795,16 +942,18 @@ public partial class MainWindow : Window
             Width = s, Height = s
         };
 
-        // 方块内容：首字母（底层）+ 图标（上层，加载失败则透明露出首字母）
-        var initials = GetInitials(box.Data);
+        // 方块内容：中间文字（缺失节点与无图标的本地 mod 显示；有图标的本地 mod 只显示纯哈希色底 + 图标）
         var contentGrid = new Grid { Width = s, Height = s };
-        contentGrid.Children.Add(new TextBlock
+        if (box.Data.IsMissingDep || string.IsNullOrEmpty(box.Data.ModIconUrl))
         {
-            Text = initials, FontSize = 20, FontWeight = FontWeight.Bold,
-            Foreground = new SolidColorBrush(Colors.White),
-            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
-            VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
-        });
+            contentGrid.Children.Add(new TextBlock
+            {
+                Text = GetInitials(box.Data), FontSize = 20, FontWeight = FontWeight.Bold,
+                Foreground = new SolidColorBrush(Colors.White),
+                HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center,
+                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
+            });
+        }
         if (!string.IsNullOrEmpty(box.Data.ModIconUrl))
         {
             var img = new Image { Stretch = Stretch.UniformToFill, Width = s, Height = s };
@@ -834,15 +983,28 @@ public partial class MainWindow : Window
         if (box.Data.IsMissingDep)
             c.Opacity = 0.5;
 
-        // 拖拽
+        // 本方块的右键菜单（在下方按节点类型构建；右键按下时手动打开）
+        ContextMenu? boxMenu = null;
+
+        // 拖拽：按下已选中的方块 → 整组拖动；未选中的 → 先单选再拖动；Ctrl+点击 → 加选/减选不拖动
+        // 右键：手动打开菜单（Avalonia 的 ContextMenu 命中测试不认画布变换）
         bg.PointerPressed += (_, e) =>
         {
+            if (e.GetCurrentPoint(bg).Properties.IsRightButtonPressed)
+            {
+                if (boxMenu != null) OpenContextMenu(boxMenu, c);
+                e.Handled = true;
+                return;
+            }
             if (e.GetCurrentPoint(bg).Properties.IsLeftButtonPressed)
             {
-                _dragging = box;
-                _dragStartPos = e.GetPosition(ModCanvas);
-                _dragStartX = box.X;
-                _dragStartY = box.Y;
+                if (e.KeyModifiers.HasFlag(KeyModifiers.Control))
+                {
+                    ToggleBoxSelection(box);
+                    e.Handled = true;
+                    return;
+                }
+                BeginBoxDrag(box, ScreenToWorld(e.GetPosition(RootGrid)));
                 BringToFront(c);
                 // 捕获指针，确保快速移出方块后仍能收到 Move / Release
                 e.Pointer.Capture(bg);
@@ -851,19 +1013,28 @@ public partial class MainWindow : Window
         };
         bg.PointerReleased += (_, e) =>
         {
-            if (_dragging == box) _dragging = null;
+            OnBoxReleased(e);
             if (e.Pointer.Captured == bg) e.Pointer.Capture(null);
         };
 
         // label 也允许拖拽（点在名称文字上时）
         lbl.PointerPressed += (_, e) =>
         {
+            if (e.GetCurrentPoint(lbl).Properties.IsRightButtonPressed)
+            {
+                if (boxMenu != null) OpenContextMenu(boxMenu, c);
+                e.Handled = true;
+                return;
+            }
             if (e.GetCurrentPoint(lbl).Properties.IsLeftButtonPressed)
             {
-                _dragging = box;
-                _dragStartPos = e.GetPosition(ModCanvas);
-                _dragStartX = box.X;
-                _dragStartY = box.Y;
+                if (e.KeyModifiers.HasFlag(KeyModifiers.Control))
+                {
+                    ToggleBoxSelection(box);
+                    e.Handled = true;
+                    return;
+                }
+                BeginBoxDrag(box, ScreenToWorld(e.GetPosition(RootGrid)));
                 BringToFront(c);
                 e.Pointer.Capture(lbl);
                 e.Handled = true;
@@ -871,11 +1042,18 @@ public partial class MainWindow : Window
         };
         lbl.PointerReleased += (_, e) =>
         {
-            if (_dragging == box) _dragging = null;
+            OnBoxReleased(e);
             if (e.Pointer.Captured == lbl) e.Pointer.Capture(null);
         };
 
-        // 位置绑定
+        void OnBoxReleased(PointerReleasedEventArgs e)
+        {
+            if (_dragging != box) return;
+            _dragging = null;
+            _dragStartPositions.Clear();
+        }
+
+        // 位置绑定（选中描边在顶层 SelectionLayer，由 SelectBox 驱动）
         box.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(ModBoxViewModel.X) ||
@@ -891,12 +1069,652 @@ public partial class MainWindow : Window
         c.Children.Add(bg);
         c.Children.Add(lbl);
         _labels[box] = lbl;
+
+        // 右键菜单：复制文件名（置顶）+ 关联选中 + 删除这个 Mod（仅本地节点；缺失前置无本地文件，不提供删除）
+        // 选中依赖树仅在有连线时提供
+        var hasConnections = box.Data.Dependencies.Count > 0 || GetDependentBoxes(box).Count > 0;
+        if (!box.Data.IsMissingDep)
+        {
+            boxMenu = CreateStyledMenu();
+            boxMenu.Items.Add(CreateMenuItem("复制 mod 文件名", true, (_, _) => CopyModFileName(box)));
+            boxMenu.Items.Add(CreateMenuItem("选中连线的 mod", true, (_, _) => SelectConnectedMods(box)));
+            boxMenu.Items.Add(CreateMenuItem("选中依赖的 mod", true, (_, _) => SelectDependencies(box)));
+            if (hasConnections)
+                boxMenu.Items.Add(CreateMenuItem("选中依赖树", true, (_, _) => SelectDependencyTree(box)));
+            boxMenu.Items.Add(CreateMenuItem("选中被依赖的 mod", true, (_, _) => SelectDependents(box)));
+            boxMenu.Items.Add(CreateMenuItem("删除这个 Mod", true, async (_, _) => await DeleteModAsync(box)));
+            boxMenu.Opening += (_, _) =>
+            {
+                // 右键同时选中该方块
+                if (!_selectedBoxes.Contains(box)) SelectBoxes([box]);
+            };
+        }
+        else
+        {
+            // 缺失前置：仅提供复制 mod 名与关联选中（无出边，不提供「选中依赖的 mod」）
+            boxMenu = CreateStyledMenu();
+            boxMenu.Items.Add(CreateMenuItem("复制 mod 名", true, (_, _) => CopyModName(box)));
+            boxMenu.Items.Add(CreateMenuItem("选中连线的 mod", true, (_, _) => SelectConnectedMods(box)));
+            if (hasConnections)
+                boxMenu.Items.Add(CreateMenuItem("选中依赖树", true, (_, _) => SelectDependencyTree(box)));
+            boxMenu.Items.Add(CreateMenuItem("选中被依赖的 mod", true, (_, _) => SelectDependents(box)));
+            boxMenu.Opening += (_, _) =>
+            {
+                if (!_selectedBoxes.Contains(box)) SelectBoxes([box]);
+            };
+        }
+
         return c;
     }
 
     private void BringToFront(Control c)
     {
         c.ZIndex = ++_zCounter;
+    }
+
+    /// <summary>
+    /// 开始方块拖动：按下已选中的方块 → 整组拖动；未选中的 → 先单选再拖动。
+    /// 记录组内每个方块的起始位置，移动时整体平移保持相对位置。
+    /// </summary>
+    private void BeginBoxDrag(ModBoxViewModel box, Point startPos)
+    {
+        _dragging = box;
+        _dragStartPos = startPos;
+        if (!_selectedBoxes.Contains(box))
+            SelectBoxes([box]);
+        _dragStartPositions.Clear();
+        foreach (var b in _selectedBoxes)
+            _dragStartPositions[b] = (b.X, b.Y);
+    }
+
+    /// <summary>Ctrl+点击：已选中则移除，未选中则加入（不影响其他已选方块），不触发拖动。</summary>
+    private void ToggleBoxSelection(ModBoxViewModel box)
+    {
+        if (_selectedBoxes.Contains(box))
+            SelectBoxes(_selectedBoxes.Where(b => !ReferenceEquals(b, box)).ToList());
+        else
+            SelectBoxes([.. _selectedBoxes, box]);
+    }
+
+    // ═══ 左下统计面板：点击选中对应分组 + 悬停文字描边散光 ═══
+
+    /// <summary>悬停时按 Tag 生成完整文字（描边副本与原文一致）。</summary>
+    private string StatText(string tag) => tag switch
+    {
+        "All" => $"总 Mod: {_vm.TotalMods}",
+        "Local" => $"本地加载: {_vm.LocalMods}",
+        "Missing" => $"缺失依赖: {_vm.MissingDeps}",
+        "Dup" => $"重复 mod: {_vm.DuplicateCount}",
+        _ => "",
+    };
+
+    private void StatLabel_PointerEntered(object? sender, PointerEventArgs e)
+    {
+        if (sender is not Grid grid || grid.Tag is not string tag) return;
+        grid.Cursor = new Cursor(StandardCursorType.Hand);
+        if (grid.Children.OfType<Border>().Any(b => b.Tag as string == "hover")) return;
+
+        // 描边层：8 方向偏移 1px 的白色文字副本（插在最底层，原文保持彩色显示在上方）
+        var canvas = new Canvas { IsHitTestVisible = false };
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dy = -1; dy <= 1; dy++)
+            {
+                if (dx == 0 && dy == 0) continue;
+                var copy = new TextBlock
+                {
+                    Text = StatText(tag),
+                    Foreground = Brushes.White,
+                    FontSize = 12,
+                    FontWeight = FontWeight.Bold,
+                    IsHitTestVisible = false,
+                };
+                Canvas.SetLeft(copy, dx);
+                Canvas.SetTop(copy, dy);
+                canvas.Children.Add(copy);
+            }
+
+        // 散光：整层加白色大模糊光晕
+        var overlay = new Border
+        {
+            Tag = "hover",
+            IsHitTestVisible = false,
+            Child = canvas,
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.White,
+                BlurRadius = 12,
+                Opacity = 0.3,
+            },
+        };
+        grid.Children.Insert(0, overlay);
+    }
+
+    private void StatLabel_PointerExited(object? sender, PointerEventArgs e)
+    {
+        if (sender is not Grid grid) return;
+        grid.Cursor = Cursor.Default;
+        var overlay = grid.Children.OfType<Border>().FirstOrDefault(b => b.Tag as string == "hover");
+        if (overlay != null) grid.Children.Remove(overlay);
+    }
+
+    private void StatAll_Pressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint((Visual)sender!).Properties.IsLeftButtonPressed) return;
+        SelectBoxes(_vm.ModBoxes.ToList()); // 总 Mod：全选
+        e.Handled = true;
+    }
+
+    private void StatLocal_Pressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint((Visual)sender!).Properties.IsLeftButtonPressed) return;
+        SelectBoxes(_vm.ModBoxes.Where(b => !b.Data.IsMissingDep).ToList()); // 本地加载
+        e.Handled = true;
+    }
+
+    private void StatMissing_Pressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint((Visual)sender!).Properties.IsLeftButtonPressed) return;
+        SelectBoxes(_vm.ModBoxes.Where(b => b.Data.IsMissingDep).ToList()); // 缺失依赖
+        e.Handled = true;
+    }
+
+    private void StatDup_Pressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint((Visual)sender!).Properties.IsLeftButtonPressed) return;
+        SelectBoxes(_vm.ModBoxes.Where(b => b.Data.IsDuplicate).ToList()); // 重复 mod
+        e.Handled = true;
+    }
+
+    /// <summary>设置选中集合（空集合表示取消全部）。描边渲染在顶层 SelectionLayer，拖动时实时跟随。</summary>
+    private void SelectBoxes(List<ModBoxViewModel> boxes)
+    {
+        // 增量更新：先移除不再选中的
+        var removed = _selectedBoxes.Where(b => !boxes.Contains(b)).ToList();
+        foreach (var b in removed)
+        {
+            b.IsSelected = false;
+            b.PropertyChanged -= OnSelectedBoxMoved;
+            if (_selectionOutlines.Remove(b, out var outline))
+            {
+                SelectionLayer.Children.Remove(outline);
+            }
+            _selectedBoxes.Remove(b);
+        }
+        // 再添加新选中的
+        foreach (var b in boxes)
+        {
+            if (!_selectedBoxes.Add(b)) continue;
+            b.IsSelected = true;
+            b.PropertyChanged += OnSelectedBoxMoved;
+            var outline = new Border
+            {
+                Width = ModBoxViewModel.BoxSize,
+                Height = ModBoxViewModel.BoxSize,
+                CornerRadius = new CornerRadius(4),
+                BorderBrush = Brushes.White,
+                BorderThickness = new Thickness(2),
+                IsHitTestVisible = false,
+            };
+            Canvas.SetLeft(outline, b.X);
+            Canvas.SetTop(outline, b.Y);
+            SelectionLayer.Children.Add(outline);
+            _selectionOutlines[b] = outline;
+        }
+        UpdateInfoPanel();
+    }
+
+    /// <summary>更新右上角信息面板：单选显示详情，多选显示数量，未选中显示提示。</summary>
+    private void UpdateInfoPanel()
+    {
+        if (_selectedBoxes.Count == 0)
+        {
+            _vm.InfoFileName = "未选中任何 mod";
+            _vm.InfoVersion = _vm.InfoMcVersions = _vm.InfoLoaders = _vm.InfoLoaderVersion = "-";
+            return;
+        }
+        if (_selectedBoxes.Count > 1)
+        {
+            _vm.InfoFileName = $"已选中 {_selectedBoxes.Count} 个 mod";
+            _vm.InfoVersion = _vm.InfoMcVersions = _vm.InfoLoaders = _vm.InfoLoaderVersion = "-";
+            return;
+        }
+        var data = _selectedBoxes.First().Data;
+        _vm.InfoFileName = data.FileName;
+        _vm.InfoVersion = string.IsNullOrEmpty(data.ModVersion) ? "-" : data.ModVersion;
+        // MC 版本：本地 jar → 优先显示 jar 内声明的区间原文（如 [1.21,1.22)）；
+        // 否则用平台数据并压缩显示（单个原样、两个为区间、多个按 major.minor 分组压缩）
+        if (!string.IsNullOrEmpty(data.JarMcVersionRange))
+        {
+            _vm.InfoMcVersions = data.JarMcVersionRange.Replace(" ", "");
+        }
+        else
+        {
+            var mcSource = data.JarMcVersions is { Count: > 0 } ? data.JarMcVersions : data.CompatibleMcVersions;
+            var mcVersions = mcSource.Where(IsMcVersionString).ToList();
+            // 去掉冗余的小版本：已列出 1.21.1 时不再显示 1.21
+            mcVersions = mcVersions
+                .Where(v => v.Count(c => c == '.') != 1 || !mcVersions.Any(o => o.StartsWith(v + ".", StringComparison.Ordinal)))
+                .ToList();
+            _vm.InfoMcVersions = SummarizeMcVersions(mcVersions);
+        }
+        _vm.InfoLoaders = data.CompatibleLoaders.Count > 0 ? string.Join("、", data.CompatibleLoaders) : "-";
+        // 加载器版本：单个纯数字（FML loaderVersion 如 [4,) 解析结果）无意义，显示 -
+        var loaderVer = data.CompatibleLoaderVersions;
+        _vm.InfoLoaderVersion = string.IsNullOrEmpty(loaderVer) || loaderVer.All(char.IsDigit) ? "-" : loaderVer;
+    }
+
+    /// <summary>选中的方块被拖动时，其描边跟随移动。</summary>
+    private void OnSelectedBoxMoved(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (sender is not ModBoxViewModel box) return;
+        if (e.PropertyName != nameof(ModBoxViewModel.X) && e.PropertyName != nameof(ModBoxViewModel.Y)) return;
+        if (_selectionOutlines.TryGetValue(box, out var outline))
+        {
+            Canvas.SetLeft(outline, box.X);
+            Canvas.SetTop(outline, box.Y);
+        }
+    }
+
+    // ═══ 重复 mod 黄色高亮框 ═══
+
+    /// <summary>
+    /// 重新计算重复标记（同一项目 ID 出现多个本地 jar）并同步黄色高亮框。
+    /// 加载完成后与删除后调用。
+    /// </summary>
+    private void UpdateDuplicateHighlights()
+    {
+        if (_lastResults == null) return;
+        var dupIds = _lastResults
+            .Where(r => !r.IsMissingDep && !string.IsNullOrEmpty(r.Id))
+            .GroupBy(r => r.Id!, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() > 1)
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in _lastResults)
+            r.IsDuplicate = dupIds.Contains(r.Id ?? "");
+
+        foreach (var box in _vm.ModBoxes.ToList())
+        {
+            if (box.Data.IsDuplicate && !_dupOutlines.ContainsKey(box))
+                AddDupOutline(box);
+            else if (!box.Data.IsDuplicate && _dupOutlines.ContainsKey(box))
+                RemoveDupOutline(box);
+        }
+        _vm.DuplicateCount = _vm.ModBoxes.Count(b => b.Data.IsDuplicate);
+    }
+
+    /// <summary>给重复 mod 加黄色高亮框（比方块稍大一圈，套在外侧）。</summary>
+    private void AddDupOutline(ModBoxViewModel box)
+    {
+        var outline = new Border
+        {
+            Width = ModBoxViewModel.BoxSize + 4,
+            Height = ModBoxViewModel.BoxSize + 4,
+            CornerRadius = new CornerRadius(6),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0xE7, 0xC4, 0x6E)),
+            BorderThickness = new Thickness(2),
+            IsHitTestVisible = false,
+        };
+        Canvas.SetLeft(outline, box.X - 2);
+        Canvas.SetTop(outline, box.Y - 2);
+        SelectionLayer.Children.Add(outline);
+        _dupOutlines[box] = outline;
+        box.PropertyChanged += OnDupBoxMoved;
+    }
+
+    private void RemoveDupOutline(ModBoxViewModel box)
+    {
+        if (!_dupOutlines.Remove(box, out var outline)) return;
+        SelectionLayer.Children.Remove(outline);
+        box.PropertyChanged -= OnDupBoxMoved;
+    }
+
+    /// <summary>重复 mod 的方块被拖动时，黄色高亮框跟随移动。</summary>
+    private void OnDupBoxMoved(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (sender is not ModBoxViewModel box) return;
+        if (e.PropertyName != nameof(ModBoxViewModel.X) && e.PropertyName != nameof(ModBoxViewModel.Y)) return;
+        if (_dupOutlines.TryGetValue(box, out var outline))
+        {
+            Canvas.SetLeft(outline, box.X - 2);
+            Canvas.SetTop(outline, box.Y - 2);
+        }
+    }
+
+    // ═══ 右键删除 Mod ═══
+
+    /// <summary>创建与左下角面板同风格的右键菜单（深色半透明底、圆角、蓝字）。</summary>
+    private static ContextMenu CreateStyledMenu()
+    {
+        return new ContextMenu
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0xCC, 0x0D, 0x1B, 0x2A)),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(4),
+            FontSize = 12,
+        };
+    }
+
+    /// <summary>创建同风格的菜单项（禁用态用淡化的蓝色）。</summary>
+    private static MenuItem CreateMenuItem(string header, bool enabled, EventHandler<Avalonia.Interactivity.RoutedEventArgs>? click)
+    {
+        var item = new MenuItem
+        {
+            Header = header,
+            IsEnabled = enabled,
+            FontSize = 12,
+            Foreground = new SolidColorBrush(enabled
+                ? Color.FromRgb(0x8A, 0xB4, 0xF8)
+                : Color.FromArgb(0x99, 0x8A, 0xB4, 0xF8)),
+        };
+        if (click != null) item.Click += click;
+        return item;
+    }
+
+    /// <summary>打开右键菜单前先关闭已打开的，保证同一时刻只有一个菜单。</summary>
+    private void OpenContextMenu(ContextMenu menu, Control placementTarget)
+    {
+        _openMenu?.Close();
+        _openMenu = menu;
+        menu.Open(placementTarget);
+    }
+
+    /// <summary>该方块依赖的 mod（出边指向的目标方块）。</summary>
+    private List<ModBoxViewModel> GetDependencyBoxes(ModBoxViewModel box)
+    {
+        var ids = new HashSet<string>(box.Data.Dependencies.Select(d => d.Id), StringComparer.OrdinalIgnoreCase);
+        return _vm.ModBoxes.Where(b => b.Data.Id != null && ids.Contains(b.Data.Id)).ToList();
+    }
+
+    /// <summary>依赖该方块的 mod（入边来源方块）。</summary>
+    private List<ModBoxViewModel> GetDependentBoxes(ModBoxViewModel box)
+    {
+        if (string.IsNullOrEmpty(box.Data.Id)) return [];
+        return _vm.ModBoxes.Where(b =>
+            !ReferenceEquals(b, box) &&
+            b.Data.Dependencies.Any(d => string.Equals(d.Id, box.Data.Id, StringComparison.OrdinalIgnoreCase))).ToList();
+    }
+
+    /// <summary>选中与该 mod 相连的所有 mod（依赖 + 被依赖 + 它自己的并集）。</summary>
+    private void SelectConnectedMods(ModBoxViewModel box)
+    {
+        var set = new HashSet<ModBoxViewModel>(GetDependencyBoxes(box)) { box };
+        foreach (var b in GetDependentBoxes(box)) set.Add(b);
+        SelectBoxes(set.ToList());
+    }
+
+    /// <summary>选中依赖树：沿连线双向传递（依赖 + 被依赖）遍历整个连通分量，选中所有相连的 mod。</summary>
+    private void SelectDependencyTree(ModBoxViewModel box)
+    {
+        var visited = new HashSet<ModBoxViewModel> { box };
+        var queue = new Queue<ModBoxViewModel>();
+        queue.Enqueue(box);
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            var neighbors = GetDependencyBoxes(current);
+            neighbors.AddRange(GetDependentBoxes(current));
+            foreach (var nb in neighbors)
+                if (visited.Add(nb))
+                    queue.Enqueue(nb);
+        }
+        SelectBoxes(visited.ToList());
+    }
+
+    /// <summary>选中该 mod 依赖的 mod（含它自己）。</summary>
+    private void SelectDependencies(ModBoxViewModel box)
+    {
+        SelectBoxes([box, .. GetDependencyBoxes(box)]);
+    }
+
+    /// <summary>选中依赖该 mod 的 mod（含它自己）。</summary>
+    private void SelectDependents(ModBoxViewModel box)
+    {
+        SelectBoxes([box, .. GetDependentBoxes(box)]);
+    }
+
+    /// <summary>同步填充画布右键菜单内容（有选中 → 批量删除；无选中 → 提示）。</summary>
+    private void RefreshCanvasMenu()
+    {
+        if (_canvasMenu == null) return;
+        _canvasMenu.Items.Clear();
+        var deletable = _selectedBoxes.Count(b => !b.Data.IsMissingDep);
+        if (deletable == 0)
+            _canvasMenu.Items.Add(CreateMenuItem("请选择至少一个 mod", false, null));
+        else
+            _canvasMenu.Items.Add(CreateMenuItem($"删除选中的 Mod ({deletable})", true,
+                async (_, _) => await DeleteSelectedModsAsync()));
+    }
+
+    /// <summary>批量删除当前选中的本地 mod（逐个确认文件删除，被依赖的自动转为缺失节点）。</summary>
+    private async Task DeleteSelectedModsAsync()
+    {
+        var boxes = _selectedBoxes.Where(b => !b.Data.IsMissingDep).ToList();
+        if (boxes.Count == 0) return;
+
+        if (!await ConfirmDeleteManyAsync(boxes)) return;
+
+        try
+        {
+            foreach (var box in boxes)
+            {
+                var data = box.Data;
+                var path = data.FilePath ?? (_modsFolder != null ? Path.Combine(_modsFolder, data.FileName) : null);
+                if (path != null && File.Exists(path))
+                    File.Delete(path);
+                RemoveModFromGraph(box);
+            }
+            UpdateDuplicateHighlights(); // 批量删除后重算重复标记
+            _vm.StatusText = $"已删除 {boxes.Count} 个 Mod";
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"删除失败: {ex.Message}";
+        }
+    }
+
+    /// <summary>状态栏文案超长截断（保留前 max 个字符 + ...）。</summary>
+    private static string TruncateForStatus(string text, int max = 40)
+        => text.Length > max ? text[..max] + "..." : text;
+
+    /// <summary>复制 mod 文件名到剪贴板。</summary>
+    private async void CopyModFileName(ModBoxViewModel box)
+    {
+        var name = box.Data.FileName;
+        if (Clipboard != null)
+        {
+            var transfer = new DataTransfer();
+            transfer.Add(DataTransferItem.CreateText(name));
+            await Clipboard.SetDataAsync(transfer);
+            _vm.StatusText = $"已复制: {TruncateForStatus(name)}";
+        }
+    }
+
+    /// <summary>复制 mod 名（中文名优先）到剪贴板。</summary>
+    private async void CopyModName(ModBoxViewModel box)
+    {
+        var name = box.DisplayName;
+        if (Clipboard != null)
+        {
+            var transfer = new DataTransfer();
+            transfer.Add(DataTransferItem.CreateText(name));
+            await Clipboard.SetDataAsync(transfer);
+            _vm.StatusText = $"已复制: {TruncateForStatus(name)}";
+        }
+    }
+
+    /// <summary>确认后删除本地 jar 文件，并从图中移除节点与连线。</summary>
+    private async Task DeleteModAsync(ModBoxViewModel box)
+    {
+        var data = box.Data;
+        var fileName = data.FileName; // 先记住原名：转为缺失节点后 FileName 会变成 <missing: ID>
+        var path = data.FilePath ?? (_modsFolder != null ? Path.Combine(_modsFolder, data.FileName) : null);
+
+        if (!await ConfirmDeleteAsync(fileName)) return;
+
+        try
+        {
+            if (path != null && File.Exists(path))
+                File.Delete(path);
+            var keptAsMissing = RemoveModFromGraph(box);
+            UpdateDuplicateHighlights(); // 删掉一个副本后，剩余副本可能不再是重复
+            _vm.StatusText = keptAsMissing
+                ? $"已删除: {fileName}（仍被其他 mod 依赖，已转为缺失节点）"
+                : $"已删除: {fileName}";
+        }
+        catch (Exception ex)
+        {
+            _vm.StatusText = $"删除失败: {ex.Message}";
+        }
+    }
+
+    /// <summary>删除确认对话框（单个 mod）。</summary>
+    private Task<bool> ConfirmDeleteAsync(string fileName)
+        => ShowConfirmDialog($"确定要删除这个 Mod 吗？\n\n{fileName}\n\n该操作会永久删除本地文件，不可恢复。");
+
+    /// <summary>删除确认对话框（批量）。</summary>
+    private Task<bool> ConfirmDeleteManyAsync(List<ModBoxViewModel> boxes)
+        => ShowConfirmDialog($"确定要删除这 {boxes.Count} 个 Mod 吗？\n\n{string.Join("\n", boxes.Select(b => b.Data.FileName))}\n\n该操作会永久删除本地文件，不可恢复。");
+
+    /// <summary>删除确认对话框（返回是否确认删除）。</summary>
+    private async Task<bool> ShowConfirmDialog(string text)
+    {
+        var message = new TextBlock
+        {
+            Text = text,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        // 列表过长时滚动显示，避免对话框超出屏幕
+        var scroll = new ScrollViewer
+        {
+            Content = message,
+            MaxHeight = 300,
+            VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            Margin = new Thickness(0, 0, 0, 12),
+        };
+        var btnCancel = new Button { Content = "取消", MinWidth = 80, Margin = new Thickness(0, 0, 8, 0) };
+        var btnOk = new Button
+        {
+            Content = "删除",
+            MinWidth = 80,
+            Background = new SolidColorBrush(Color.FromRgb(0x8C, 0x2A, 0x2A)),
+            Foreground = Brushes.White,
+        };
+        var panel = new StackPanel
+        {
+            Margin = new Thickness(16),
+            Children =
+            {
+                scroll,
+                new StackPanel
+                {
+                    Orientation = Avalonia.Layout.Orientation.Horizontal,
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+                    Children = { btnCancel, btnOk },
+                },
+            },
+        };
+        var win = new Window
+        {
+            Title = "确认删除",
+            Width = 420,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false,
+            Content = panel,
+        };
+        btnCancel.Click += (_, _) => win.Close(false);
+        btnOk.Click += (_, _) => win.Close(true);
+        return await win.ShowDialog<bool>(this);
+    }
+
+    /// <summary>
+    /// 从图中移除节点：连线与箭头、方块视觉、选中状态与统计。
+    /// 若该 mod 仍被其他 mod 依赖，则转为半透明缺失节点保留（返回 true），否则完全移除（返回 false）。
+    /// </summary>
+    private bool RemoveModFromGraph(ModBoxViewModel box)
+    {
+        var data = box.Data;
+        // 是否仍有其他 mod 依赖它
+        var isDependedOn = _lastResults?.Any(r =>
+            !ReferenceEquals(r, data) &&
+            !string.IsNullOrEmpty(data.Id) &&
+            r.Dependencies.Any(d => string.Equals(d.Id, data.Id, StringComparison.OrdinalIgnoreCase))) == true;
+
+        if (isDependedOn)
+        {
+            ConvertToMissingNode(box);
+            return true;
+        }
+
+        // 选中集（描边清理）
+        if (_selectedBoxes.Remove(box))
+        {
+            box.PropertyChanged -= OnSelectedBoxMoved;
+            if (_selectionOutlines.Remove(box, out var outline))
+                SelectionLayer.Children.Remove(outline);
+        }
+        // 相关连线与视觉
+        var affected = _vm.Connections
+            .Where(c => ReferenceEquals(c.Source, box) || ReferenceEquals(c.Target, box)).ToList();
+        foreach (var conn in affected)
+        {
+            if (_connVisuals.Remove(conn, out var visuals))
+            {
+                ArrowCanvas.Children.Remove(visuals.Curve);
+                ArrowCanvas.Children.Remove(visuals.Arrow);
+            }
+            _vm.Connections.Remove(conn);
+        }
+        // 方块视觉（画布容器 + 名称标签）
+        if (_labels.Remove(box, out var lbl) && lbl.Parent is Control boxCanvas)
+            ModCanvas.Children.Remove(boxCanvas);
+        RemoveDupOutline(box);
+        _vm.ModBoxes.Remove(box);
+        // 结果集与统计
+        if (_lastResults?.Remove(box.Data) == true)
+            RefreshGraphStats();
+        return false;
+    }
+
+    /// <summary>把被依赖的已删除 mod 转为半透明缺失节点保留：清空出边（缺失节点为叶子），保留入边与选中状态。</summary>
+    private void ConvertToMissingNode(ModBoxViewModel box)
+    {
+        var data = box.Data;
+        data.IsMissingDep = true;
+        data.FilePath = null;
+        data.FileName = $"<missing: {data.Id}>";
+        data.Dependencies.Clear();
+
+        // 视觉：半透明 + 移除右键删除菜单（缺失节点不提供删除）
+        if (_labels.TryGetValue(box, out var lbl) && lbl.Parent is Control boxCanvas)
+        {
+            boxCanvas.Opacity = 0.5;
+            boxCanvas.ContextMenu = null;
+        }
+        // 移除出边连线与视觉（入边保留）
+        var outgoing = _vm.Connections.Where(c => ReferenceEquals(c.Source, box)).ToList();
+        foreach (var conn in outgoing)
+        {
+            if (_connVisuals.Remove(conn, out var visuals))
+            {
+                ArrowCanvas.Children.Remove(visuals.Curve);
+                ArrowCanvas.Children.Remove(visuals.Arrow);
+            }
+            _vm.Connections.Remove(conn);
+        }
+        RefreshGraphStats();
+    }
+
+    /// <summary>按当前结果集重算左下角统计。</summary>
+    private void RefreshGraphStats()
+    {
+        if (_lastResults == null) return;
+        _vm.TotalMods = _lastResults.Count;
+        _vm.LocalMods = _lastResults.Count(m => !m.IsMissingDep);
+        _vm.IdentifiedMods = _lastResults.Count(m => !string.IsNullOrEmpty(m.Id) && !m.IsMissingDep);
+        _vm.UnidentifiedMods = _lastResults.Count(m => string.IsNullOrEmpty(m.Id) && !m.IsMissingDep);
+        _vm.MissingDeps = _lastResults.Count(m => m.IsMissingDep);
     }
 
     private void UpdateConnections() { foreach (var c in _vm.Connections) c.UpdatePositions(); }
